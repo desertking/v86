@@ -9594,6 +9594,14 @@ pub fn jit_seed_context() -> u32 {
     if flags.cpl3() { 2 } else { 1 }
 }
 
+/// 1 when the guest already ran code on this physical page (interpreter hotness or compiled code).
+#[no_mangle]
+pub fn jit_seed_page_seen(physical: u32) -> u32 {
+    let ctx = get_jit_state();
+    let page = Page::page_of(physical);
+    (ctx.entry_points.contains_key(&page) || ctx.pages.contains_key(&page)) as u32
+}
+
 /// 0: skip, 1: retry later, 2: submitted to the normal JIT, 3: already compiled.
 #[no_mangle]
 pub unsafe fn jit_seed_page(linear: u32, physical: u32, context: u32, count: u32) -> u32 {
