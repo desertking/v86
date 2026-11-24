@@ -5570,6 +5570,7 @@ pub unsafe fn jit_find_cache_entry_for_dynamic_chaining(
 pub type FixedHasher = std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
 
 struct JoinBudget {
+    enabled: bool,
     // pages admitted past the page cap by hot-edge joins
     extra: u32,
     // pages admitted by hot-edge joins at all
@@ -5581,6 +5582,7 @@ fn jit_find_basic_blocks(
     ctx: &mut JitState,
     entry_points: HashSet<i32>,
     cpu: CpuContext,
+    seed: bool,
 ) -> Vec<BasicBlock> {
     fn follow_jump(
         virt_target: i32,
@@ -5624,7 +5626,7 @@ fn jit_find_basic_blocks(
 
         // A hot-edge join admits the page past the blacklist (it is compiled elsewhere) and past
         // the page cap, up to its own budget.
-        let joining = hot_edge_regions_enabled()
+        let joining = join.enabled && hot_edge_regions_enabled()
             && !pages.contains(&phys_page)
             && from.map_or(false, |f| {
                 ctx.region_joins.get(&f).map_or(false, |targets| targets.contains(&phys_page))
@@ -5704,7 +5706,7 @@ fn jit_find_basic_blocks(
 
     // B3 hotness tiering: a compilation whose entry lands on a tier-2-promoted page
     // gets the expanded budgets (more pages per module + deeper RET-speculation).
-    let tier2 = ctx.tier2_pages.len() > 0
+    let tier2 = !seed && ctx.tier2_pages.len() > 0
         && entry_points.iter().any(|&virt| {
             match cpu::translate_address_read_no_side_effects(virt) {
                 Ok(phys) => ctx.tier2_pages.contains(&Page::page_of(phys)),
@@ -5717,7 +5719,7 @@ fn jit_find_basic_blocks(
     // compilation-wide cap so dispatchers can absorb hot targets. Non-dispatcher
     // modules rarely reach it (hot direct-jump chains are short); it stays far
     // below the global-MAX_PAGES=48 setting that OOM'd V8.
-    let max_pages = if cpu.state_flags.is_32() {
+    let max_pages = if cpu.state_flags.is_32() && !seed {
         let base = if unsafe { JIT_INDIRECT_REGIONS } {
             unsafe { MAX_PAGES.max(JIT_INDIRECT_REGION_MAX_PAGES) }
         } else {
@@ -5728,7 +5730,7 @@ fn jit_find_basic_blocks(
         1
     };
 
-    let mut join = JoinBudget { extra: 0, pages: 0 };
+    let mut join = JoinBudget { enabled: !seed, extra: 0, pages: 0 };
     unsafe { (*std::ptr::addr_of_mut!(LAST_COMPILE_JOINED_PAGES)).clear() };
 
     for virt_addr in entry_points {
@@ -6489,6 +6491,7 @@ fn jit_analyze_and_generate(
     phys_entry_point: u32,
     cs_offset: u32,
     state_flags: CachedStateFlags,
+    seed: bool,
 ) {
     let page = Page::page_of(phys_entry_point);
 
@@ -6540,7 +6543,7 @@ fn jit_analyze_and_generate(
         .iter()
         .map(|e| virt_page.to_address() as i32 | *e as i32)
         .collect();
-    let basic_blocks = jit_find_basic_blocks(ctx, entry_points, cpu.clone());
+    let basic_blocks = jit_find_basic_blocks(ctx, entry_points, cpu.clone(), seed);
 
     let mut pages = HashSet::new();
 
@@ -9567,6 +9570,82 @@ fn x87_run_scan(start: u32, last_instruction_addr: u32, include_last: bool) -> V
     run
 }
 
+// Scratch space for one host-supplied page hint. The host validates its byte hash
+// in the same event-loop turn before asking the normal JIT to compile it.
+const JIT_SEED_MAX_ENTRIES: usize = 64;
+static mut JIT_SEED_ENTRIES: [u16; JIT_SEED_MAX_ENTRIES] = [0; JIT_SEED_MAX_ENTRIES];
+
+#[no_mangle]
+pub fn jit_seed_entries_ptr() -> u32 {
+    std::ptr::addr_of_mut!(JIT_SEED_ENTRIES) as u32
+}
+
+#[no_mangle]
+pub unsafe fn jit_seed_resolve(linear: u32) -> u32 {
+    cpu::translate_address_no_fault(linear as i32, false).unwrap_or(u32::MAX)
+}
+
+#[no_mangle]
+pub fn jit_seed_context() -> u32 {
+    let flags = cpu::get_state_flags();
+    if !flags.is_32() || !flags.ssize_32() || !flags.has_flat_segmentation() || cpu::get_seg_cs() != 0 {
+        return 0;
+    }
+    if flags.cpl3() { 2 } else { 1 }
+}
+
+/// 0: skip, 1: retry later, 2: submitted to the normal JIT, 3: already compiled.
+#[no_mangle]
+pub unsafe fn jit_seed_page(linear: u32, physical: u32, context: u32, count: u32) -> u32 {
+    if JIT_DISABLED || count == 0 || count as usize > JIT_SEED_MAX_ENTRIES || (linear | physical) & 0xfff != 0
+        || physical.checked_add(4096).map_or(true, |end| end > *global_pointers::memory_size)
+        || !(1..=2).contains(&context)
+    {
+        return 0;
+    }
+    if cpu::page_contains_bp(linear) || jit_seed_context() != context || jit_seed_resolve(linear) != physical {
+        return 1;
+    }
+
+    let mut ctx = get_jit_state();
+    if ctx.compiling.is_some() || ctx.aot_staged.is_some() {
+        return 1;
+    }
+    let page = Page::page_of(physical);
+    let flags = cpu::get_state_flags();
+    if ctx.pages.get(&page).is_some_and(|info| info.state_flags == flags) {
+        return 3;
+    }
+    let offsets = std::slice::from_raw_parts(std::ptr::addr_of!(JIT_SEED_ENTRIES).cast::<u16>(), count as usize);
+    // Leave page tails to the live JIT. The package only binds the bytes on this page.
+    let mut entries = offsets.iter().copied().filter(|&offset| {
+        offset < 4096 && !is_near_end_of_page(physical + u32::from(offset))
+    });
+    let Some(first) = entries.next() else { return 0 };
+    let (_, tracked) = jit_page_hotness(&mut ctx, page);
+    tracked.insert(first);
+    tracked.extend(entries);
+
+    jit_analyze_and_generate(
+        &mut ctx,
+        (linear + u32::from(first)) as i32,
+        physical + u32::from(first),
+        0,
+        flags,
+        true,
+    );
+    2
+}
+
+#[inline]
+fn jit_page_hotness(ctx: &mut JitState, page: Page) -> &mut (u32, HashSet<u16>) {
+    ctx.entry_points.entry(page).or_insert_with(|| {
+        cpu::tlb_set_has_code(page, true);
+        profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);
+        (0, HashSet::new())
+    })
+}
+
 pub fn jit_increase_hotness_and_maybe_compile(
     virt_address: i32,
     phys_address: u32,
@@ -9581,11 +9660,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
     let mut ctx = get_jit_state();
     let is_compiling = ctx.compiling.is_some();
     let page = Page::page_of(phys_address);
-    let (hotness, entry_points) = ctx.entry_points.entry(page).or_insert_with(|| {
-        cpu::tlb_set_has_code(page, true);
-        profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);
-        (0, HashSet::new())
-    });
+    let (hotness, entry_points) = jit_page_hotness(&mut ctx, page);
 
     if !is_near_end_of_page(phys_address)
         || page_tails_enabled() && tail_entry_compilable(phys_address, cs_offset, state_flags)
@@ -9601,7 +9676,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
         // only try generating if we're in the correct address space
         if cpu::translate_address_read_no_side_effects(virt_address) == Ok(phys_address) {
             *hotness = 0;
-            jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags)
+            jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags, false)
         }
         else {
             profiler::stat_increment(stat::COMPILE_WRONG_ADDRESS_SPACE);
