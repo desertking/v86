@@ -6199,12 +6199,62 @@ fn gen_ftol_call_site_condition(ctx: &mut JitContext, negated: bool) {
     ctx.builder.free_local(result);
 }
 
+fn gen_delphi_call_site_condition(ctx: &mut JitContext, negated: bool) {
+    gen_get_reg32(ctx, regs::ESP);
+    ctx.builder
+        .load_fixed_i32(global_pointers::get_seg_offset(regs::SS));
+    ctx.builder.add_i32();
+    gen_get_reg32(ctx, regs::EBP);
+    gen_get_reg32(ctx, regs::EBX);
+    ctx.builder.call_fn3_ret("jit_delphi_call_site");
+    gen_read_tlb_cache_invalidate(ctx);
+    gen_x87_local_cache_invalidate_all_runtime(ctx);
+    ctx.builder.x87_top_ready = false;
+    let result = ctx.builder.set_new_local();
+
+    ctx.builder.get_local(&result);
+    ctx.builder.const_i32(0);
+    ctx.builder.ge_i32();
+    ctx.builder.if_void();
+    ctx.builder
+        .load_fixed_i32(unsafe { std::ptr::addr_of!(crate::jit::DELPHI_CALL_ESP) } as u32);
+    gen_set_reg32(ctx, regs::ESP);
+    ctx.builder.get_local(&result);
+    ctx.builder.const_i32(1);
+    ctx.builder.ne_i32();
+    ctx.builder.if_void();
+    ctx.builder
+        .load_fixed_i32(unsafe { std::ptr::addr_of!(crate::jit::DELPHI_CALL_EAX) } as u32);
+    gen_set_reg32(ctx, regs::EAX);
+    ctx.builder
+        .load_fixed_i32(unsafe { std::ptr::addr_of!(crate::jit::DELPHI_CALL_ECX) } as u32);
+    gen_set_reg32(ctx, regs::ECX);
+    ctx.builder
+        .load_fixed_i32(unsafe { std::ptr::addr_of!(crate::jit::DELPHI_CALL_EDX) } as u32);
+    gen_set_reg32(ctx, regs::EDX);
+    ctx.builder.block_end();
+    ctx.builder.block_end();
+
+    ctx.builder.get_local(&result);
+    ctx.builder.const_i32(0);
+    if negated {
+        ctx.builder.ge_i32();
+    }
+    else {
+        ctx.builder.lt_i32();
+    }
+    ctx.builder.free_local(result);
+}
+
 pub fn gen_condition_fn(ctx: &mut JitContext, condition: u8) {
     if condition & !1 == crate::jit::WBUF_CALL_CONDITION {
         gen_wbuf_call_site_condition(ctx, condition & 1 != 0);
     }
     else if condition & !1 == crate::jit::FTOL_CALL_CONDITION {
         gen_ftol_call_site_condition(ctx, condition & 1 != 0);
+    }
+    else if condition & !1 == crate::jit::DELPHI_CALL_CONDITION {
+        gen_delphi_call_site_condition(ctx, condition & 1 != 0);
     }
     else if condition & 0xF0 == 0x00 || condition & 0xF0 == 0x70 || condition & 0xF0 == 0x80 {
         match condition & 0xF {

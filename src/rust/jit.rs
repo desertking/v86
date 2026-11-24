@@ -623,6 +623,290 @@ unsafe fn ftol_call_site_inner(esp: u32) -> i32 {
     FTOL_CALL_RESULT_HI = (value >> 32) as i32;
     0
 }
+pub const DELPHI_CALL_CONDITION: u8 = 0xF4;
+const DELPHI_TRUNC: [u8; 34] = [
+    0x83, 0xEC, 0x0C, 0xD9, 0x3C, 0x24, 0xD9, 0x7C, 0x24, 0x02, 0x9B, 0x66, 0x81, 0x4C, 0x24, 0x02, 0x00,
+    0x0F, 0xD9, 0x6C, 0x24, 0x02, 0xDF, 0x7C, 0x24, 0x04, 0x9B, 0xD9, 0x2C, 0x24, 0x59, 0x58, 0x5A, 0xC3,
+];
+const DELPHI_FRAC: [u8; 45] = [
+    0x55, 0x8B, 0xEC, 0xDB, 0x6D, 0x08, 0xD9, 0xC0, 0x83, 0xEC, 0x04, 0xD9, 0x3C, 0x24, 0xD9, 0x7C, 0x24,
+    0x02, 0x9B, 0x66, 0x81, 0x4C, 0x24, 0x02, 0x00, 0x0F, 0xD9, 0x6C, 0x24, 0x02, 0xD9, 0xFC, 0x9B, 0xD9,
+    0x2C, 0x24, 0x83, 0xC4, 0x04, 0xDE, 0xE9, 0x5D, 0xC2, 0x0C, 0x00,
+];
+const DELPHI_FLOOR: [u8; 50] = [
+    0x55, 0x8B, 0xEC, 0x53, 0xDB, 0x6D, 0x08, 0xE8, 0, 0, 0, 0, 0x8B, 0xD8, 0x0F, 0xB7, 0x45, 0x10, 0x50,
+    0xFF, 0x75, 0x0C, 0xFF, 0x75, 0x08, 0xE8, 0, 0, 0, 0, 0xD8, 0x1D, 0, 0, 0, 0, 0x9B, 0xDF, 0xE0, 0x9E,
+    0x73, 0x01, 0x4B, 0x8B, 0xC3, 0x5B, 0x5D, 0xC2, 0x0C, 0x00,
+];
+const DELPHI_FLOOR_WILD: [(usize, usize); 3] = [(8, 12), (26, 30), (32, 36)];
+const DELPHI_TRUNC_KIND: i32 = 0;
+const DELPHI_FRAC_KIND: i32 = 1;
+const DELPHI_FLOOR_KIND: i32 = 2;
+static mut DELPHI_CALL_FUSION: bool = false;
+static mut DELPHI_CALL_SITES_COMPILED: u32 = 0;
+static mut DELPHI_CALL_SITE_HITS: u32 = 0;
+static mut DELPHI_CALL_SITE_FALLBACKS: u32 = 0;
+pub static mut DELPHI_CALL_EAX: i32 = 0;
+pub static mut DELPHI_CALL_ECX: i32 = 0;
+pub static mut DELPHI_CALL_EDX: i32 = 0;
+pub static mut DELPHI_CALL_ESP: i32 = 0;
+
+#[no_mangle]
+pub fn set_jit_delphi_call_fusion(on: u32) { unsafe { DELPHI_CALL_FUSION = on != 0 } }
+#[no_mangle]
+pub fn get_jit_delphi_call_fusion() -> u32 { unsafe { DELPHI_CALL_FUSION as u32 } }
+#[no_mangle]
+pub unsafe fn jit_delphi_call_sites_get_compiled() -> u32 { DELPHI_CALL_SITES_COMPILED }
+#[no_mangle]
+pub unsafe fn jit_delphi_call_sites_get_hits() -> u32 { DELPHI_CALL_SITE_HITS }
+#[no_mangle]
+pub unsafe fn jit_delphi_call_sites_get_fallbacks() -> u32 { DELPHI_CALL_SITE_FALLBACKS }
+
+struct DelphiPattern {
+    words: [u64; 7],
+    masks: [u64; 7],
+    len: u32,
+}
+
+const fn delphi_pattern(bytes: &[u8], wild: &[(usize, usize)]) -> DelphiPattern {
+    let mut words = [0u64; 7];
+    let mut masks = [0u64; 7];
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut skip = false;
+        let mut w = 0;
+        while w < wild.len() {
+            if i >= wild[w].0 && i < wild[w].1 {
+                skip = true;
+            }
+            w += 1;
+        }
+        if !skip {
+            words[i / 8] |= (bytes[i] as u64) << (8 * (i % 8));
+            masks[i / 8] |= 0xFFu64 << (8 * (i % 8));
+        }
+        i += 1;
+    }
+    DelphiPattern { words, masks, len: bytes.len() as u32 }
+}
+
+static DELPHI_PATTERNS: [DelphiPattern; 3] = [
+    delphi_pattern(&DELPHI_TRUNC, &[]),
+    delphi_pattern(&DELPHI_FRAC, &[]),
+    delphi_pattern(&DELPHI_FLOOR, &DELPHI_FLOOR_WILD),
+];
+
+#[inline(always)]
+unsafe fn delphi_pattern_match(phys: u32, pattern: &DelphiPattern) -> bool {
+    if phys & 0xFFF > 0x1000 - ((pattern.len + 7) & !7) {
+        return false;
+    }
+    let base = memory::mem8.add(phys as usize) as *const u64;
+    let mut i = 0;
+    while i < 7 {
+        if pattern.masks[i] != 0 && std::ptr::read_unaligned(base.add(i)) & pattern.masks[i] != pattern.words[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+unsafe fn delphi_leaf_kind_phys(phys: u32) -> i32 {
+    if memory::in_mapped_range(phys) {
+        return -1;
+    }
+    let first = *memory::mem8.add(phys as usize);
+    let kind = match first {
+        0x83 => DELPHI_TRUNC_KIND,
+        0x55 => match *memory::mem8.add(phys as usize + 3) {
+            0xDB => DELPHI_FRAC_KIND,
+            0x53 => DELPHI_FLOOR_KIND,
+            _ => return -1,
+        },
+        _ => return -1,
+    };
+    if delphi_pattern_match(phys, &DELPHI_PATTERNS[kind as usize]) { kind } else { -1 }
+}
+
+pub(crate) unsafe fn delphi_call_site_candidate(call_target: i32) -> bool {
+    if !DELPHI_CALL_FUSION {
+        return false;
+    }
+    let phys = match cpu::translate_address_read_no_side_effects(call_target) {
+        Ok(phys) => phys,
+        Err(()) => return false,
+    };
+    if phys.saturating_add(56) > *global_pointers::memory_size || delphi_leaf_kind_phys(phys) < 0 {
+        return false;
+    }
+    if !codegen_dry_run() {
+        DELPHI_CALL_SITES_COMPILED = DELPHI_CALL_SITES_COMPILED.wrapping_add(1);
+    }
+    true
+}
+
+#[inline(always)]
+unsafe fn delphi_write16(addr: u32, value: u16) {
+    std::ptr::write_unaligned(memory::mem8.add(addr as usize) as *mut u16, value);
+}
+
+unsafe fn delphi_leaf_kind_virt(acc: &WbufAccess, target: u32) -> i32 {
+    if target & 0xFFF > 0x1000 - 56 || !wbuf_ok(acc, target, 56, false) {
+        return -1;
+    }
+    delphi_leaf_kind_phys(target)
+}
+
+unsafe fn delphi_trunc(base: u32) -> (i32, i32, i32) {
+    let cw = *global_pointers::fpu_control_word;
+    delphi_write16(base, cw);
+    delphi_write16(base + 2, cw);
+    let chop = crate::cpu::arith::or16(cw as i32, 0x0F00) as u16;
+    delphi_write16(base + 2, chop);
+    crate::cpu::fpu::set_control_word(chop);
+    let value = crate::cpu::fpu::fpu_convert_to_i64(crate::cpu::fpu::fpu_get_st0());
+    wbuf_write_u32(base + 4, value as u32);
+    wbuf_write_u32(base + 8, (value >> 32) as u32);
+    crate::cpu::fpu::fpu_pop();
+    crate::cpu::fpu::set_control_word(cw);
+    (wbuf_read_u32(base) as i32, value as i32, (value >> 32) as i32)
+}
+
+unsafe fn delphi_frac(entry: u32, ebp: u32) {
+    wbuf_write_u32(entry - 4, ebp);
+    crate::cpu::fpu::fpu_fldm80_without_fault((entry + 4) as i32);
+    crate::cpu::instructions::instr16_D9_0_reg(0);
+    let base = crate::cpu::arith::sub32((entry - 4) as i32, 4) as u32;
+    let cw = *global_pointers::fpu_control_word;
+    delphi_write16(base, cw);
+    delphi_write16(base + 2, cw);
+    let chop = crate::cpu::arith::or16(cw as i32, 0x0F00) as u16;
+    delphi_write16(base + 2, chop);
+    crate::cpu::fpu::set_control_word(chop);
+    crate::cpu::fpu::fpu_frndint();
+    crate::cpu::fpu::set_control_word(cw);
+    crate::cpu::arith::add32(base as i32, 4);
+    crate::cpu::instructions::instr_DE_5_reg(1);
+}
+
+unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32, target: u32) -> i32 {
+    let kind = delphi_leaf_kind_virt(acc, target);
+    if kind < 0 {
+        return -1;
+    }
+    match kind {
+        DELPHI_TRUNC_KIND => {
+            let base = match esp.checked_sub(12) {
+                Some(base) => base,
+                None => return -1,
+            };
+            if !wbuf_ok(acc, base, 12, true) {
+                return -1;
+            }
+            let (ecx, eax, edx) = delphi_trunc(base);
+            DELPHI_CALL_ECX = ecx;
+            DELPHI_CALL_EAX = eax;
+            DELPHI_CALL_EDX = edx;
+            DELPHI_CALL_ESP = (esp + 4) as i32;
+        },
+        DELPHI_FRAC_KIND => {
+            let low = match esp.checked_sub(8) {
+                Some(low) => low,
+                None => return -1,
+            };
+            if !wbuf_ok(acc, low, 8, true) || !wbuf_ok(acc, esp + 4, 12, false) {
+                return -1;
+            }
+            delphi_frac(esp, ebp);
+            DELPHI_CALL_ESP = (esp + 16) as i32;
+        },
+        _ => {
+            let low = match esp.checked_sub(32) {
+                Some(low) => low,
+                None => return -1,
+            };
+            if !wbuf_ok(acc, low, 32, true) || !wbuf_ok(acc, esp + 4, 12, false) {
+                return -1;
+            }
+            let trunc_target = target.wrapping_add(12).wrapping_add(wbuf_read_u32(target + 8));
+            let frac_target = target.wrapping_add(30).wrapping_add(wbuf_read_u32(target + 26));
+            let zero_addr = wbuf_read_u32(target + 32);
+            if delphi_leaf_kind_virt(acc, trunc_target) != DELPHI_TRUNC_KIND
+                || delphi_leaf_kind_virt(acc, frac_target) != DELPHI_FRAC_KIND
+                || !wbuf_ok(acc, zero_addr, 4, false)
+            {
+                return -1;
+            }
+            let frame = esp - 4;
+            wbuf_write_u32(frame, ebp);
+            wbuf_write_u32(esp - 8, ebx);
+            crate::cpu::fpu::fpu_fldm80_without_fault((esp + 4) as i32);
+            wbuf_write_u32(esp - 12, target + 12);
+            let (ecx, eax, edx) = delphi_trunc(esp - 24);
+            let mut floor = eax;
+            wbuf_write_u32(esp - 12, (wbuf_read_u32(esp + 12) & 0xFFFF) as u32);
+            wbuf_write_u32(esp - 16, wbuf_read_u32(esp + 8));
+            wbuf_write_u32(esp - 20, wbuf_read_u32(esp + 4));
+            wbuf_write_u32(esp - 24, target + 30);
+            delphi_frac(esp - 24, frame);
+            crate::cpu::instructions::instr_D8_3_mem(zero_addr as i32);
+            let ah = (crate::cpu::fpu::fpu_load_status_word() >> 8) as i32;
+            *global_pointers::flags = *global_pointers::flags & !255 | ah;
+            *global_pointers::flags = *global_pointers::flags & crate::cpu::cpu::FLAGS_MASK | crate::cpu::cpu::FLAGS_DEFAULT;
+            *global_pointers::flags_changed &= !255;
+            if ah & 1 != 0 {
+                floor = crate::cpu::arith::dec32(floor);
+            }
+            DELPHI_CALL_ECX = ecx;
+            DELPHI_CALL_EAX = floor;
+            DELPHI_CALL_EDX = edx;
+            DELPHI_CALL_ESP = (esp + 16) as i32;
+        },
+    }
+    cpu::mark_fpu_simd_dirty();
+    kind
+}
+
+#[no_mangle]
+pub unsafe fn jit_delphi_call_site(esp: u32, ebp: u32, ebx: u32) -> i32 {
+    if !DELPHI_CALL_FUSION {
+        return -1;
+    }
+    let r = delphi_call_site_entry(esp, ebp, ebx);
+    if r < 0 {
+        DELPHI_CALL_SITE_FALLBACKS = DELPHI_CALL_SITE_FALLBACKS.wrapping_add(1);
+    }
+    else {
+        DELPHI_CALL_SITE_HITS = DELPHI_CALL_SITE_HITS.wrapping_add(1);
+    }
+    r
+}
+
+unsafe fn delphi_call_site_entry(esp: u32, ebp: u32, ebx: u32) -> i32 {
+    if *global_pointers::cr & (cpu::CR0_EM | cpu::CR0_TS) != 0 {
+        return -1;
+    }
+    let cw = *global_pointers::fpu_control_word;
+    if cw & 0x3F != 0x3F {
+        return -1;
+    }
+    let acc = wbuf_access();
+    if !wbuf_ok(&acc, esp, 4, false) {
+        return -1;
+    }
+    let ret = wbuf_read_u32(esp);
+    let site = match ret.checked_sub(5) {
+        Some(site) => site,
+        None => return -1,
+    };
+    if !wbuf_ok(&acc, site, 5, false) || *memory::mem8.add(site as usize) != 0xE8 {
+        return -1;
+    }
+    let target = ret.wrapping_add(wbuf_read_u32(site + 1));
+    delphi_call_site_inner(&acc, esp, ebp, ebx, target)
+}
+
 static mut WBUF_CALL_SITES: u32 = 1;
 static mut WBUF_CALL_SITES_COMPILED: u32 = 0;
 static mut WBUF_CALL_SITE_HITS: u32 = 0;
@@ -4905,6 +5189,41 @@ fn jit_find_basic_blocks(
                         && cpu.ssize_32()
                         && cpu.cs_offset == 0
                         && memory::read8(addr_before_instruction) == 0xE8
+                        && unsafe { delphi_call_site_candidate(jump_target) }
+                    {
+                        let next_block_addr = if !next_on_page
+                            || !tails && is_near_end_of_page(current_address)
+                        {
+                            None
+                        }
+                        else {
+                            Some(current_address)
+                        };
+                        current_block.ty = BasicBlockType::ConditionalJump {
+                            next_block_addr,
+                            next_block_branch_taken_addr: follow_jump(
+                                jump_target,
+                                ctx,
+                                &mut pages,
+                                &mut page_blacklist,
+                                max_pages,
+                                &mut marked_as_entry,
+                                &mut to_visit_stack,
+                                Some(Page::page_of(phys_addr)),
+                                &mut join,
+                            ),
+                            condition: DELPHI_CALL_CONDITION,
+                            jump_offset: offset,
+                            jump_offset_is_32: is_32,
+                        };
+                        break;
+                    }
+
+                    if has_next_instruction
+                        && is_32
+                        && cpu.ssize_32()
+                        && cpu.cs_offset == 0
+                        && memory::read8(addr_before_instruction) == 0xE8
                         && unsafe { wbuf_call_site_candidate(jump_target) }
                     {
                         let next_block_addr = if !next_on_page
@@ -9005,6 +9324,9 @@ fn jit_codegen_fingerprint() -> u64 {
         }
         if FTOL_CALL_FUSION {
             add(0x7A11_0011);
+        }
+        if DELPHI_CALL_FUSION {
+            add(0x7A11_0042);
         }
         if JIT_SMC_EXIT {
             add(0x7A11_0012);
