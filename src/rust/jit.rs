@@ -745,14 +745,18 @@ unsafe fn delphi_leaf_kind_phys(phys: u32) -> i32 {
 }
 
 pub(crate) unsafe fn delphi_call_site_candidate(call_target: i32) -> bool {
-    if !DELPHI_CALL_FUSION {
+    if !DELPHI_CALL_FUSION && !GM8_COLLISION_HLE {
         return false;
     }
     let phys = match cpu::translate_address_read_no_side_effects(call_target) {
         Ok(phys) => phys,
         Err(()) => return false,
     };
-    if phys.saturating_add(56) > *global_pointers::memory_size || delphi_leaf_kind_phys(phys) < 0 {
+    if phys.saturating_add(0x500) > *global_pointers::memory_size {
+        return false;
+    }
+    let leaf = DELPHI_CALL_FUSION && delphi_leaf_kind_phys(phys) >= 0;
+    if !leaf && !(GM8_COLLISION_HLE && gm8_collision_match_phys(phys)) {
         return false;
     }
     if !codegen_dry_run() {
@@ -1013,7 +1017,554 @@ unsafe fn delphi_lean(acc: &WbufAccess, kind: i32, esp: u32, ebp: u32, ebx: u32,
     kind
 }
 
+const GM8_COLLISION_LEN: u32 = 1260;
+static GM8_COLLISION_WORDS: [u64; 158] = [
+    0x565388C483EC8B55,
+    0xA5907D8D30758B57,
+    0xA07D8DF28BA5A5A5,
+    0x8BFC4D89A5A5A5A5,
+    0x347D8300FB45C6F8,
+    0x8B000004B0840F00,
+    0x8B087DA0453B9045,
+    0x8B06EBBC4589A045,
+    0xBC5D8BBC45899045,
+    0x087EA8453B98458B,
+    0x06EBB84589A8458B,
+    0x758BB8458998458B,
+    0x7DA4453B94458BB8,
+    0xEBB44589A4458B08,
+    0x8BB4458994458B06,
+    0x9C458BF04589B445,
+    0xAC458B087EAC453B,
+    0x9C458B06EBB04589,
+    0x4589B0458BB04589,
+    0x00001DD84845DDEC,
+    0x850F9EE0DF9B0000,
+    0xD81845DD00000103,
+    0xE0DF9B000000001D,
+    0xDD000000F0850F9E,
+    0x000000001DD84045,
+    0x00DD850F9EE0DF9B,
+    0x001DD81045DD0000,
+    0x0F9EE0DF9B000000,
+    0x3845DD000000CA85,
+    0xDF9B000000001DD8,
+    0x000000B7850F9EE0,
+    0x0000001DD80845DD,
+    0xA4850F9EE0DF9B00,
+    0xCC8C0FF32B000000,
+    0x89C4758946000003,
+    0xEC458BF0758BF45D,
+    0xC04589407A7CC62B,
+    0x5D03FC5D2BF45D8B,
+    0x450358452BC68B54,
+    0x045F3B5B7CDB8550,
+    0x473B527CC085567D,
+    0x148B0C578B4D7D08,
+    0x8B417400023C809A,
+    0x245D032C5D2BF45D,
+    0x20450328452BC68B,
+    0x3B34558B2C7CDB85,
+    0x207CC085247D045A,
+    0x187D08423B34558B,
+    0x148B0C528B34558B,
+    0xC6097400023C809A,
+    0x00000347E901FB45,
+    0x45FF8A75C04DFF46,
+    0xFF70850FC44DFFF4,
+    0xDD00000330E9FFFF,
+    0x000000001DD83845,
+    0x012B850F9EE0DF9B,
+    0x001DD80845DD0000,
+    0x0F9EE0DF9B000000,
+    0x0FF32B0000011885,
+    0x758946000003028C,
+    0x8BF0758BF45D89C4,
+    0x00EA8C0FC62BEC45,
+    0x458BC04589400000,
+    0xDB8C4589FC452BF4,
+    0x5445DB4875DC8C45,
+    0x243CDBF4C483C1DE,
+    0xD88B00000000E89B,
+    0x8C458958452BC68B,
+    0x45DB4075DC8C45DB,
+    0x3CDBF4C483C1DE50,
+    0x8500000000E89B24,
+    0x3B000000938C0FDB,
+    0x0000008A8D0F045F,
+    0x000000828C0FC085,
+    0x0C578B7D7D08473B,
+    0x7400023C809A148B,
+    0x892C452BF4458B71,
+    0x1875DC8C45DB8C45,
+    0xF4C483C1DE2445DB,
+    0x000000E89B243CDB,
+    0x28452BC68BD88B00,
+    0x75DC8C45DB8C4589,
+    0xC483C1DE2045DB10,
+    0x0000E89B243CDBF4,
+    0x558B2C7CDB850000,
+    0xC085247D045A3B34,
+    0x08423B34558B207C,
+    0x0C528B34558B187D,
+    0x7400023C809A148B,
+    0x020DE901FB45C609,
+    0x850FC04DFF460000,
+    0xFFF445FFFFFFFF1A,
+    0xFFFFFEFC850FC44D,
+    0x3845DD000001F2E9,
+    0x000000002DDBE0D9,
+    0x0000000035D8C9DE,
+    0xE89B243CDBF4C483,
+    0x9BE05DDD00000000,
+    0x002DDBE0D93845DD,
+    0x0035D8C9DE000000,
+    0x3CDBF4C483000000,
+    0xDD00000000E89B24,
+    0xE0D90845DD9BD85D,
+    0xC9DE000000002DDB,
+    0xC4830000000035D8,
+    0x0000E89B243CDBF4,
+    0x45DD9BD05DDD0000,
+    0x0000002DDBE0D908,
+    0x00000035D8C9DE00,
+    0x9B243CDBF4C48300,
+    0xC85DDD00000000E8,
+    0x00015E8C0FF32B9B,
+    0xF45D89C475894600,
+    0xC62BEC458BF0758B,
+    0x89400000013D8C0F,
+    0xFC452BF4458BC045,
+    0x4DDC8C45DB8C4589,
+    0x458958452BC68BD8,
+    0xDEE04DDC8845DB88,
+    0xDE5445DB4875DCC1,
+    0x9B243CDBF4C483C1,
+    0x8BD88B00000000E8,
+    0xDB8C458958452BC6,
+    0xF4458BD84DDC8C45,
+    0x45DB884589FC452B,
+    0x75DCE9DEE04DDC88,
+    0xC483C1DE5045DB40,
+    0x0000E89B243CDBF4,
+    0x00BF8C0FDB850000,
+    0xB68D0F045F3B0000,
+    0xAE8C0FC085000000,
+    0x8D0F08473B000000,
+    0x8B0C578B000000A5,
+    0x840F00023C809A14,
+    0x2BF4458B00000095,
+    0x8C45DB8C45892C45,
+    0x28452BC68BC84DDC,
+    0x4DDC8845DB884589,
+    0x45DB1875DCC1DED0,
+    0x3CDBF4C483C1DE24,
+    0x8B00000000E89B24,
+    0x458928452BC68BD8,
+    0x8BC84DDC8C45DB8C,
+    0x8845892C452BF445,
+    0xE9DED04DDC8845DB,
+    0xC1DE2045DB1075DC,
+    0xE89B243CDBF4C483,
+    0x297CDB8500000000,
+    0x217D045A3B34558B,
+    0x3B34558B1D7CC085,
+    0x8B34558B157D0842,
+    0x023C809A148B0C52,
+    0xEB01FB45C6067400,
+    0xC7850FC04DFF4616,
+    0x4DFFF445FFFFFFFE,
+    0x0FFFFFFEA9850FC4,
+    0xE58B5B5E5FFB45B6,
+    0x000000000054C25D,
+];
+static GM8_COLLISION_MASKS: [u64; 158] = [
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x0000FFFFFFFFFFFF,
+    0xFFFFFFFFFFFF0000,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFF00000000FF,
+    0xFFFFFFFFFFFFFFFF,
+    0x00000000FFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x00FFFFFFFFFFFFFF,
+    0xFFFFFFFFFF000000,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFF00000000FFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x000000FFFFFFFFFF,
+    0xFFFFFFFFFFFFFF00,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x00000000FFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x00FFFFFFFFFFFFFF,
+    0xFFFFFFFFFF000000,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFF00000000FFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFF00000000FFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x000000FFFFFFFFFF,
+    0xFFFFFFFFFFFFFF00,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x0000FFFFFFFFFFFF,
+    0xFFFFFFFFFFFF0000,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x00000000FFFFFFFF,
+    0x00000000FFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFF00000000,
+    0x00FFFFFFFFFFFFFF,
+    0x00FFFFFFFF000000,
+    0xFFFFFFFFFF000000,
+    0xFF00000000FFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFF00000000FFFF,
+    0xFFFF00000000FFFF,
+    0x0000FFFFFFFFFFFF,
+    0xFFFFFFFFFFFF0000,
+    0x000000FFFFFFFFFF,
+    0x000000FFFFFFFF00,
+    0xFFFFFFFFFFFFFF00,
+    0xFFFFFF00000000FF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFF00000000FF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x0000FFFFFFFFFFFF,
+    0xFFFFFFFFFFFF0000,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFF00000000FFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFF00000000,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0x00000000FFFFFFFF,
+];
+
+const GM8_COLLISION_KIND: i32 = 3;
+static mut GM8_COLLISION_HLE: bool = false;
+static mut GM8_COLLISION_HITS: u32 = 0;
+static mut GM8_COLLISION_FALLBACKS: [u32; 8] = [0; 8];
+pub static mut DELPHI_IN_EAX: i32 = 0;
+pub static mut DELPHI_IN_ECX: i32 = 0;
+pub static mut DELPHI_IN_EDX: i32 = 0;
+
+#[no_mangle]
+pub fn set_jit_gm8_collision_hle(on: u32) { unsafe { GM8_COLLISION_HLE = on != 0 } }
+#[no_mangle]
+pub fn get_jit_gm8_collision_hle() -> u32 { unsafe { GM8_COLLISION_HLE as u32 } }
+#[no_mangle]
+pub unsafe fn jit_gm8_collision_hits() -> u32 { GM8_COLLISION_HITS }
+#[no_mangle]
+pub unsafe fn jit_gm8_collision_fallback_reason(i: u32) -> u32 { GM8_COLLISION_FALLBACKS[(i & 7) as usize] }
+
+#[inline(always)]
+unsafe fn gm8_miss(reason: usize) -> i32 {
+    GM8_COLLISION_FALLBACKS[reason] = GM8_COLLISION_FALLBACKS[reason].wrapping_add(1);
+    -1
+}
+
+unsafe fn gm8_collision_match_phys(phys: u32) -> bool {
+    if phys & 0xFFF > 0x1000 - 8 * GM8_COLLISION_WORDS.len() as u32 || memory::in_mapped_range(phys) {
+        return false;
+    }
+    let base = memory::mem8.add(phys as usize) as *const u64;
+    let mut i = 0;
+    while i < GM8_COLLISION_WORDS.len() {
+        if std::ptr::read_unaligned(base.add(i)) & GM8_COLLISION_MASKS[i] != GM8_COLLISION_WORDS[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline(always)]
+unsafe fn gm8_read32(acc: &WbufAccess, addr: u32) -> Option<u32> {
+    if wbuf_ok(acc, addr, 4, false) { Some(wbuf_read_u32(addr)) } else { None }
+}
+
+#[inline(always)]
+unsafe fn gm8_f64(addr: u32) -> f64 {
+    f64::from_bits(std::ptr::read_unaligned(memory::mem8.add(addr as usize) as *const u64))
+}
+
+#[inline(always)]
+fn gm8_floor(v: f64) -> Option<i32> {
+    if !(v.abs() < 9223372036854775808.0) {
+        return None;
+    }
+    let t = v.trunc();
+    let low = t as i64 as i32;
+    Some(if v - t < 0.0 { low.wrapping_sub(1) } else { low })
+}
+
+struct Gm8Mask {
+    width: i32,
+    height: i32,
+    data: u32,
+}
+
+#[inline(always)]
+unsafe fn gm8_mask(acc: &WbufAccess, mask: u32) -> Option<Gm8Mask> {
+    if !wbuf_ok(acc, mask, 16, false) {
+        return None;
+    }
+    Some(Gm8Mask { width: wbuf_read_u32(mask + 4) as i32, height: wbuf_read_u32(mask + 8) as i32, data: wbuf_read_u32(mask + 12) })
+}
+
+#[inline(always)]
+unsafe fn gm8_pixel(acc: &WbufAccess, m: &Gm8Mask, x: i32, y: i32) -> Option<bool> {
+    if x < 0 || x >= m.width || y < 0 || y >= m.height {
+        return Some(false);
+    }
+    let column = gm8_read32(acc, m.data.wrapping_add((x as u32).wrapping_mul(4)))?;
+    let at = column.wrapping_add(y as u32);
+    if !wbuf_ok(acc, at, 1, false) {
+        return None;
+    }
+    Some(*memory::mem8.add(at as usize) != 0)
+}
+
+unsafe fn gm8_collision(acc: &WbufAccess, esp: u32, target: u32) -> i32 {
+    if !GM8_COLLISION_HLE {
+        return gm8_miss(0);
+    }
+    if !crate::softfloat::is_fpu_relaxed() {
+        return gm8_miss(1);
+    }
+    let cw = *global_pointers::fpu_control_word;
+    let sw = *global_pointers::fpu_status_word;
+    if sw & !cw & 0x3F != 0 || cw & 0x300 == 0 || cw & 0xC00 != 0 || cw & 0x32 != 0x32 {
+        return gm8_miss(2);
+    }
+    let top = *global_pointers::fpu_stack_ptr as u32;
+    if !delphi_lean_slot_free(top, 4) {
+        return gm8_miss(2);
+    }
+    let floor_target = target.wrapping_add(0x216).wrapping_add(wbuf_read_u32(target + 0x212));
+    let one_addr = wbuf_read_u32(target + 0x9E);
+    let zero_addr = wbuf_read_u32(target + 0xEA);
+    if delphi_leaf_kind_virt(acc, floor_target) != DELPHI_FLOOR_KIND
+        || gm8_read32(acc, one_addr) != Some(0x3F80_0000)
+        || gm8_read32(acc, zero_addr) != Some(0)
+    {
+        return gm8_miss(3);
+    }
+    if esp < 0xC0 || !wbuf_ok(acc, esp - 0xC0, 0xC0, true) || !wbuf_ok(acc, esp, 0x58, false) {
+        return gm8_miss(4);
+    }
+    let arg = |o: u32| esp + o - 4;
+    let mask1 = DELPHI_IN_EAX as u32;
+    let rect1 = DELPHI_IN_EDX as u32;
+    let x1 = DELPHI_IN_ECX;
+    let mask2 = wbuf_read_u32(arg(0x34));
+    let result = if mask2 == 0 {
+        0
+    }
+    else {
+        let rect2 = wbuf_read_u32(arg(0x30));
+        if !wbuf_ok(acc, rect1, 16, false) || !wbuf_ok(acc, rect2, 16, false) {
+            return gm8_miss(4);
+        }
+        let r = |p: u32, i: u32| wbuf_read_u32(p + i * 4) as i32;
+        let left = r(rect2, 0).max(r(rect1, 0));
+        let top_y = r(rect2, 1).max(r(rect1, 1));
+        let right = r(rect2, 2).min(r(rect1, 2));
+        let bottom = r(rect2, 3).min(r(rect1, 3));
+        let d = |o: u32| gm8_f64(arg(o));
+        let (xs1, ys1, a1, xs2, ys2, a2) = (d(0x48), d(0x40), d(0x38), d(0x18), d(0x10), d(0x08));
+        if [xs1, ys1, a1, xs2, ys2, a2].iter().any(|v| v.is_nan()) {
+            return gm8_miss(5);
+        }
+        if a1 != 0.0 || a2 != 0.0 {
+            return gm8_miss(6);
+        }
+        let unscaled = xs1 == 1.0 && xs2 == 1.0 && ys1 == 1.0 && ys2 == 1.0;
+        if !unscaled && (xs1 == 0.0 || ys1 == 0.0 || xs2 == 0.0 || ys2 == 0.0) {
+            return gm8_miss(5);
+        }
+        let i = |o: u32| wbuf_read_u32(arg(o)) as i32;
+        let (y1, ox1, oy1, x2, y2, ox2, oy2) = (i(0x58), i(0x54), i(0x50), i(0x2C), i(0x28), i(0x24), i(0x20));
+        let m1 = match gm8_mask(acc, mask1) {
+            Some(m) => m,
+            None => return gm8_miss(4),
+        };
+        let m2 = match gm8_mask(acc, mask2) {
+            Some(m) => m,
+            None => return gm8_miss(4),
+        };
+        let mut hit = 0;
+        if right >= left && bottom >= top_y {
+            let mut x = left;
+            'outer: loop {
+                let mut y = top_y;
+                loop {
+                    let (p1x, p1y, p2x, p2y) = if unscaled {
+                        (
+                            x.wrapping_sub(x1).wrapping_add(ox1),
+                            y.wrapping_sub(y1).wrapping_add(oy1),
+                            x.wrapping_sub(x2).wrapping_add(ox2),
+                            y.wrapping_sub(y2).wrapping_add(oy2),
+                        )
+                    }
+                    else {
+                        let f = |a: i32, s: f64, o: i32| gm8_floor(a as f64 / s + o as f64);
+                        let p1x = match f(x.wrapping_sub(x1), xs1, ox1) { Some(v) => v, None => return gm8_miss(5) };
+                        let p1y = match f(y.wrapping_sub(y1), ys1, oy1) { Some(v) => v, None => return gm8_miss(5) };
+                        match gm8_pixel(acc, &m1, p1x, p1y) {
+                            Some(true) => {},
+                            Some(false) => {
+                                if y == bottom { break; }
+                                y += 1;
+                                continue;
+                            },
+                            None => return gm8_miss(4),
+                        }
+                        let p2x = match f(x.wrapping_sub(x2), xs2, ox2) { Some(v) => v, None => return gm8_miss(5) };
+                        let p2y = match f(y.wrapping_sub(y2), ys2, oy2) { Some(v) => v, None => return gm8_miss(5) };
+                        (p1x, p1y, p2x, p2y)
+                    };
+                    let first = match gm8_pixel(acc, &m1, p1x, p1y) {
+                        Some(v) => v,
+                        None => return gm8_miss(4),
+                    };
+                    if first {
+                        match gm8_pixel(acc, &m2, p2x, p2y) {
+                            Some(true) => {
+                                hit = 1;
+                                break 'outer;
+                            },
+                            Some(false) => {},
+                            None => return gm8_miss(4),
+                        }
+                    }
+                    if y == bottom { break; }
+                    y += 1;
+                }
+                if x == right { break; }
+                x += 1;
+            }
+        }
+        hit
+    };
+    DELPHI_CALL_EAX = result;
+    DELPHI_CALL_ECX = DELPHI_IN_ECX;
+    DELPHI_CALL_EDX = DELPHI_IN_EDX;
+    DELPHI_CALL_ESP = (esp + 4 + 0x54) as i32;
+    GM8_COLLISION_HITS = GM8_COLLISION_HITS.wrapping_add(1);
+    GM8_COLLISION_KIND
+}
+
 unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32, target: u32) -> i32 {
+    if target & 0xFFF <= 0x1000 - 8 * GM8_COLLISION_WORDS.len() as u32
+        && *memory::mem8.add(target as usize + 3) == 0x83
+        && wbuf_ok(acc, target, 8 * GM8_COLLISION_WORDS.len() as u32, false)
+        && gm8_collision_match_phys(target)
+    {
+        return gm8_collision(acc, esp, target);
+    }
+    if !DELPHI_CALL_FUSION {
+        return delphi_miss(2);
+    }
     let kind = delphi_leaf_kind_virt(acc, target);
     if kind < 0 {
         DELPHI_LAST_MISS_TARGET = target;
@@ -1103,7 +1654,7 @@ unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32,
 
 #[no_mangle]
 pub unsafe fn jit_delphi_call_site(esp: u32, ebp: u32, ebx: u32) -> i32 {
-    if !DELPHI_CALL_FUSION {
+    if !DELPHI_CALL_FUSION && !GM8_COLLISION_HLE {
         return -1;
     }
     let r = delphi_call_site_entry(esp, ebp, ebx);

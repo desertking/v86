@@ -6200,6 +6200,15 @@ fn gen_ftol_call_site_condition(ctx: &mut JitContext, negated: bool) {
 }
 
 fn gen_delphi_call_site_condition(ctx: &mut JitContext, negated: bool) {
+    for (reg, slot) in [
+        (regs::EAX, unsafe { std::ptr::addr_of!(crate::jit::DELPHI_IN_EAX) } as u32),
+        (regs::ECX, unsafe { std::ptr::addr_of!(crate::jit::DELPHI_IN_ECX) } as u32),
+        (regs::EDX, unsafe { std::ptr::addr_of!(crate::jit::DELPHI_IN_EDX) } as u32),
+    ] {
+        ctx.builder.const_i32(slot as i32);
+        gen_get_reg32(ctx, reg);
+        ctx.builder.store_aligned_i32(0);
+    }
     gen_get_reg32(ctx, regs::ESP);
     ctx.builder
         .load_fixed_i32(global_pointers::get_seg_offset(regs::SS));
