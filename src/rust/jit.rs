@@ -646,6 +646,11 @@ static mut DELPHI_CALL_FUSION: bool = false;
 static mut DELPHI_CALL_SITES_COMPILED: u32 = 0;
 static mut DELPHI_CALL_SITE_HITS: u32 = 0;
 static mut DELPHI_CALL_SITE_FALLBACKS: u32 = 0;
+static mut DELPHI_FALLBACK_REASONS: [u32; 8] = [0; 8];
+static mut DELPHI_LAST_MISS_TARGET: u32 = 0;
+static mut DELPHI_LEAN_HITS: u32 = 0;
+#[no_mangle]
+pub unsafe fn jit_delphi_call_lean_hits() -> u32 { DELPHI_LEAN_HITS }
 pub static mut DELPHI_CALL_EAX: i32 = 0;
 pub static mut DELPHI_CALL_ECX: i32 = 0;
 pub static mut DELPHI_CALL_EDX: i32 = 0;
@@ -661,6 +666,16 @@ pub unsafe fn jit_delphi_call_sites_get_compiled() -> u32 { DELPHI_CALL_SITES_CO
 pub unsafe fn jit_delphi_call_sites_get_hits() -> u32 { DELPHI_CALL_SITE_HITS }
 #[no_mangle]
 pub unsafe fn jit_delphi_call_sites_get_fallbacks() -> u32 { DELPHI_CALL_SITE_FALLBACKS }
+#[no_mangle]
+pub unsafe fn jit_delphi_call_fallback_reason(i: u32) -> u32 { DELPHI_FALLBACK_REASONS[(i & 7) as usize] }
+#[no_mangle]
+pub unsafe fn jit_delphi_call_last_miss_target() -> u32 { DELPHI_LAST_MISS_TARGET }
+
+#[inline(always)]
+unsafe fn delphi_miss(reason: usize) -> i32 {
+    DELPHI_FALLBACK_REASONS[reason] = DELPHI_FALLBACK_REASONS[reason].wrapping_add(1);
+    -1
+}
 
 struct DelphiPattern {
     words: [u64; 7],
@@ -758,6 +773,43 @@ unsafe fn delphi_leaf_kind_virt(acc: &WbufAccess, target: u32) -> i32 {
     delphi_leaf_kind_phys(target)
 }
 
+unsafe fn delphi_value_safe(v: crate::softfloat::F80, register: bool) -> bool {
+    if register && crate::softfloat::is_fpu_relaxed() && v.sign_exponent == crate::softfloat::RELAXED_TAG {
+        let a = f64::from_bits(v.mantissa).abs();
+        return a < 9223372036854775808.0 && (a == 0.0 || a >= f64::MIN_POSITIVE);
+    }
+    let e = v.sign_exponent & 0x7FFF;
+    if e == 0 {
+        return v.mantissa == 0;
+    }
+    e < 0x3FFF + 63 && v.mantissa >> 63 == 1
+}
+
+unsafe fn delphi_exceptions_impossible(acc: &WbufAccess, kind: i32, esp: u32) -> bool {
+    let cw = *global_pointers::fpu_control_word;
+    let unmasked = !cw & 0x3F;
+    if *global_pointers::fpu_status_word & unmasked != 0 {
+        return false;
+    }
+    if unmasked == 0 {
+        return true;
+    }
+    let sp = *global_pointers::fpu_stack_ptr as u32;
+    let empty = *global_pointers::fpu_stack_empty as u32;
+    if kind == DELPHI_TRUNC_KIND {
+        return empty >> sp & 1 == 0 && delphi_value_safe(crate::cpu::fpu::fpu_get_st0(), true);
+    }
+    if empty >> (sp.wrapping_sub(1) & 7) & 1 == 0 || empty >> (sp.wrapping_sub(2) & 7) & 1 == 0 {
+        return false;
+    }
+    if !wbuf_ok(acc, esp + 4, 10, false) {
+        return false;
+    }
+    let mantissa = std::ptr::read_unaligned(memory::mem8.add(esp as usize + 4) as *const u64);
+    let sign_exponent = std::ptr::read_unaligned(memory::mem8.add(esp as usize + 12) as *const u16);
+    delphi_value_safe(crate::softfloat::F80 { mantissa, sign_exponent }, false)
+}
+
 unsafe fn delphi_trunc(base: u32) -> (i32, i32, i32) {
     let cw = *global_pointers::fpu_control_word;
     delphi_write16(base, cw);
@@ -790,19 +842,200 @@ unsafe fn delphi_frac(entry: u32, ebp: u32) {
     crate::cpu::instructions::instr_DE_5_reg(1);
 }
 
-unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32, target: u32) -> i32 {
-    let kind = delphi_leaf_kind_virt(acc, target);
-    if kind < 0 {
+#[inline(always)]
+unsafe fn delphi_lean_image(acc: &WbufAccess, addr: u32) -> Option<f64> {
+    if !wbuf_ok(acc, addr, 10, false) {
+        return None;
+    }
+    let mantissa = std::ptr::read_unaligned(memory::mem8.add(addr as usize) as *const u64);
+    let se = std::ptr::read_unaligned(memory::mem8.add(addr as usize + 8) as *const u16);
+    let exp = (se & 0x7FFF) as i32;
+    let x = if exp == 0 && mantissa == 0 {
+        if se & 0x8000 != 0 { -0.0 } else { 0.0 }
+    }
+    else {
+        if mantissa >> 63 != 1 || mantissa & 0x7FF != 0 || exp < 16383 - 1022 || exp >= 16383 + 63 {
+            return None;
+        }
+        let bits = ((se as u64 & 0x8000) << 48) | (((exp - 16383 + 1023) as u64) << 52) | ((mantissa << 1) >> 12);
+        f64::from_bits(bits)
+    };
+    Some(x)
+}
+
+#[inline(always)]
+unsafe fn delphi_lean_slot_free(top: u32, n: u32) -> bool {
+    let empty = *global_pointers::fpu_stack_empty as u32;
+    let mut i = 1;
+    while i <= n {
+        if empty >> (top.wrapping_sub(i) & 7) & 1 == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline(always)]
+unsafe fn delphi_lean_set_slot(slot: u32, value: f64) {
+    *global_pointers::fpu_st.add((slot & 7) as usize) =
+        crate::softfloat::F80 { mantissa: value.to_bits(), sign_exponent: crate::softfloat::RELAXED_TAG };
+}
+
+#[inline(always)]
+unsafe fn delphi_lean_cw_words(cw: u16) -> u32 { cw as u32 | ((cw | 0x0F00) as u32) << 16 }
+
+unsafe fn delphi_lean(acc: &WbufAccess, kind: i32, esp: u32, ebp: u32, ebx: u32, target: u32) -> i32 {
+    let cw = *global_pointers::fpu_control_word;
+    let sw = *global_pointers::fpu_status_word;
+    if sw & !cw & 0x3F != 0 || cw & 0x300 == 0 || cw & 0x20 == 0 {
         return -1;
     }
+    let top = *global_pointers::fpu_stack_ptr as u32;
     match kind {
         DELPHI_TRUNC_KIND => {
+            if *global_pointers::fpu_stack_empty as u32 >> top & 1 != 0 {
+                return -1;
+            }
+            let st0 = *global_pointers::fpu_st.add(top as usize);
+            if st0.sign_exponent != crate::softfloat::RELAXED_TAG {
+                return -1;
+            }
+            let x = f64::from_bits(st0.mantissa);
+            if !(x.abs() < 9223372036854775808.0) {
+                return -1;
+            }
             let base = match esp.checked_sub(12) {
                 Some(base) => base,
                 None => return -1,
             };
             if !wbuf_ok(acc, base, 12, true) {
                 return -1;
+            }
+            let t = x.trunc() as i64;
+            let words = delphi_lean_cw_words(cw);
+            wbuf_write_u32(base, words);
+            wbuf_write_u32(base + 4, t as u32);
+            wbuf_write_u32(base + 8, (t >> 32) as u32);
+            crate::cpu::arith::or16(cw as i32, 0x0F00);
+            *global_pointers::fpu_stack_empty |= 1 << top;
+            *global_pointers::fpu_stack_ptr = (top + 1 & 7) as u8;
+            DELPHI_CALL_ECX = words as i32;
+            DELPHI_CALL_EAX = t as i32;
+            DELPHI_CALL_EDX = (t >> 32) as i32;
+            DELPHI_CALL_ESP = (esp + 4) as i32;
+        },
+        DELPHI_FRAC_KIND => {
+            if !delphi_lean_slot_free(top, 2) {
+                return -1;
+            }
+            let low = match esp.checked_sub(8) {
+                Some(low) => low,
+                None => return -1,
+            };
+            if !wbuf_ok(acc, low, 8, true) {
+                return -1;
+            }
+            let x = match delphi_lean_image(acc, esp + 4) {
+                Some(x) => x,
+                None => return -1,
+            };
+            let t = x.trunc();
+            wbuf_write_u32(esp - 4, ebp);
+            wbuf_write_u32(esp - 8, delphi_lean_cw_words(cw));
+            crate::cpu::arith::add32((esp - 8) as i32, 4);
+            delphi_lean_set_slot(top.wrapping_sub(2), t);
+            delphi_lean_set_slot(top.wrapping_sub(1), x - t);
+            *global_pointers::fpu_stack_empty &= !(1u8 << (top.wrapping_sub(1) & 7));
+            *global_pointers::fpu_stack_ptr = (top.wrapping_sub(1) & 7) as u8;
+            DELPHI_CALL_ESP = (esp + 16) as i32;
+        },
+        _ => {
+            if !delphi_lean_slot_free(top, 2) {
+                return -1;
+            }
+            let low = match esp.checked_sub(32) {
+                Some(low) => low,
+                None => return -1,
+            };
+            if !wbuf_ok(acc, low, 32, true) {
+                return -1;
+            }
+            let zero_addr = wbuf_read_u32(target + 32);
+            if !wbuf_ok(acc, zero_addr, 4, false) || wbuf_read_u32(zero_addr) != 0 {
+                return -1;
+            }
+            let trunc_target = target.wrapping_add(12).wrapping_add(wbuf_read_u32(target + 8));
+            let frac_target = target.wrapping_add(30).wrapping_add(wbuf_read_u32(target + 26));
+            if delphi_leaf_kind_virt(acc, trunc_target) != DELPHI_TRUNC_KIND
+                || delphi_leaf_kind_virt(acc, frac_target) != DELPHI_FRAC_KIND
+            {
+                return -1;
+            }
+            let x = match delphi_lean_image(acc, esp + 4) {
+                Some(x) if x.abs() < 9223372036854775808.0 => x,
+                _ => return -1,
+            };
+            let t = x.trunc();
+            let ti = t as i64;
+            let frac = x - t;
+            let words = delphi_lean_cw_words(cw);
+            wbuf_write_u32(esp - 4, ebp);
+            wbuf_write_u32(esp - 8, ebx);
+            wbuf_write_u32(esp - 12, wbuf_read_u32(esp + 12) & 0xFFFF);
+            wbuf_write_u32(esp - 16, wbuf_read_u32(esp + 8));
+            wbuf_write_u32(esp - 20, wbuf_read_u32(esp + 4));
+            wbuf_write_u32(esp - 24, target + 30);
+            wbuf_write_u32(esp - 28, esp - 4);
+            wbuf_write_u32(esp - 32, words);
+            delphi_lean_set_slot(top.wrapping_sub(2), t);
+            delphi_lean_set_slot(top.wrapping_sub(1), frac);
+            let cc: u16 = if frac < 0.0 { 0x0100 } else if frac == 0.0 { 0x4000 } else { 0 };
+            let sw = sw & !0x4700 | cc;
+            *global_pointers::fpu_status_word = sw;
+            crate::cpu::arith::add32((esp - 32) as i32, 4);
+            let ah = (crate::cpu::fpu::fpu_load_status_word() >> 8) as i32;
+            *global_pointers::flags = *global_pointers::flags & !255 | ah;
+            *global_pointers::flags = *global_pointers::flags & crate::cpu::cpu::FLAGS_MASK | crate::cpu::cpu::FLAGS_DEFAULT;
+            *global_pointers::flags_changed &= !255;
+            let mut floor = ti as i32;
+            if ah & 1 != 0 {
+                floor = crate::cpu::arith::dec32(floor);
+            }
+            DELPHI_CALL_ECX = words as i32;
+            DELPHI_CALL_EAX = floor;
+            DELPHI_CALL_EDX = (ti >> 32) as i32;
+            DELPHI_CALL_ESP = (esp + 16) as i32;
+        },
+    }
+    cpu::mark_fpu_simd_dirty();
+    DELPHI_LEAN_HITS = DELPHI_LEAN_HITS.wrapping_add(1);
+    kind
+}
+
+unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32, target: u32) -> i32 {
+    let kind = delphi_leaf_kind_virt(acc, target);
+    if kind < 0 {
+        DELPHI_LAST_MISS_TARGET = target;
+        return delphi_miss(2);
+    }
+    if crate::softfloat::is_fpu_relaxed() {
+        let r = delphi_lean(acc, kind, esp, ebp, ebx, target);
+        if r >= 0 {
+            return r;
+        }
+    }
+    if !delphi_exceptions_impossible(acc, kind, esp) {
+        return delphi_miss(3);
+    }
+    match kind {
+        DELPHI_TRUNC_KIND => {
+            let base = match esp.checked_sub(12) {
+                Some(base) => base,
+                None => return delphi_miss(4),
+            };
+            if !wbuf_ok(acc, base, 12, true) {
+                return delphi_miss(4);
             }
             let (ecx, eax, edx) = delphi_trunc(base);
             DELPHI_CALL_ECX = ecx;
@@ -813,10 +1046,10 @@ unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32,
         DELPHI_FRAC_KIND => {
             let low = match esp.checked_sub(8) {
                 Some(low) => low,
-                None => return -1,
+                None => return delphi_miss(4),
             };
             if !wbuf_ok(acc, low, 8, true) || !wbuf_ok(acc, esp + 4, 12, false) {
-                return -1;
+                return delphi_miss(4);
             }
             delphi_frac(esp, ebp);
             DELPHI_CALL_ESP = (esp + 16) as i32;
@@ -824,10 +1057,10 @@ unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32,
         _ => {
             let low = match esp.checked_sub(32) {
                 Some(low) => low,
-                None => return -1,
+                None => return delphi_miss(4),
             };
             if !wbuf_ok(acc, low, 32, true) || !wbuf_ok(acc, esp + 4, 12, false) {
-                return -1;
+                return delphi_miss(4);
             }
             let trunc_target = target.wrapping_add(12).wrapping_add(wbuf_read_u32(target + 8));
             let frac_target = target.wrapping_add(30).wrapping_add(wbuf_read_u32(target + 26));
@@ -836,7 +1069,7 @@ unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32,
                 || delphi_leaf_kind_virt(acc, frac_target) != DELPHI_FRAC_KIND
                 || !wbuf_ok(acc, zero_addr, 4, false)
             {
-                return -1;
+                return delphi_miss(5);
             }
             let frame = esp - 4;
             wbuf_write_u32(frame, ebp);
@@ -885,23 +1118,19 @@ pub unsafe fn jit_delphi_call_site(esp: u32, ebp: u32, ebx: u32) -> i32 {
 
 unsafe fn delphi_call_site_entry(esp: u32, ebp: u32, ebx: u32) -> i32 {
     if *global_pointers::cr & (cpu::CR0_EM | cpu::CR0_TS) != 0 {
-        return -1;
-    }
-    let cw = *global_pointers::fpu_control_word;
-    if cw & 0x3F != 0x3F {
-        return -1;
+        return delphi_miss(0);
     }
     let acc = wbuf_access();
     if !wbuf_ok(&acc, esp, 4, false) {
-        return -1;
+        return delphi_miss(1);
     }
     let ret = wbuf_read_u32(esp);
     let site = match ret.checked_sub(5) {
         Some(site) => site,
-        None => return -1,
+        None => return delphi_miss(1),
     };
     if !wbuf_ok(&acc, site, 5, false) || *memory::mem8.add(site as usize) != 0xE8 {
-        return -1;
+        return delphi_miss(1);
     }
     let target = ret.wrapping_add(wbuf_read_u32(site + 1));
     delphi_call_site_inner(&acc, esp, ebp, ebx, target)
