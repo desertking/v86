@@ -10108,6 +10108,9 @@ fn jit_codegen_fingerprint() -> u64 {
         if DELPHI_CALL_FUSION {
             add(0x7A11_0042);
         }
+        if GM8_COLLISION_HLE {
+            add(0x7A11_0043);
+        }
         if JIT_SMC_EXIT {
             add(0x7A11_0012);
         }
