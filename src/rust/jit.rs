@@ -2489,6 +2489,7 @@ static mut JIT_CHAIN_TIER2_ACCOUNTING: bool = true;
 // callee's total instruction count (leaf qualification).
 static mut JIT_RET_SPECULATION: bool = false;
 static mut JIT_RET_MEMO_INLINE: bool = false;
+static mut JIT_INDIRECT_SITE_CACHE: bool = false;
 static mut JIT_FWAIT_INLINE: bool = false;
 static mut JIT_MULTI_ENTRY_LOOP_SAFETY: bool = false;
 static mut JIT_SSE_SCALAR_INLINE: bool = false;
@@ -2868,6 +2869,11 @@ pub fn fwait_inline_enabled() -> bool { unsafe { JIT_FWAIT_INLINE } }
 pub fn set_jit_ret_memo_inline(on: u32) { unsafe { JIT_RET_MEMO_INLINE = on != 0 } }
 #[no_mangle]
 pub fn get_jit_ret_memo_inline() -> u32 { unsafe { JIT_RET_MEMO_INLINE as u32 } }
+
+#[no_mangle]
+pub fn set_jit_indirect_site_cache(on: u32) { unsafe { JIT_INDIRECT_SITE_CACHE = on != 0 } }
+#[no_mangle]
+pub fn get_jit_indirect_site_cache() -> u32 { unsafe { JIT_INDIRECT_SITE_CACHE as u32 } }
 static mut JIT_RET_SPEC_MAX_INSTR: u32 = 24;
 const RET_SPEC_MAX_CANDIDATES: usize = 4;
 
@@ -2917,6 +2923,57 @@ struct RetMemo {
 }
 static mut RET_CACHE: [RetMemo; RET_CACHE_CAPACITY] =
     [RetMemo { eip: 0, flags: 0, packed: -1, epoch: 0 }; RET_CACHE_CAPACITY];
+// One most recent cross-module target per indirect instruction. This bounded,
+// tagged table keeps storage independent of compiled-module and AOT lifetimes.
+// Site collisions only evict predictions. Destination validity is the same as
+// for RET_CACHE, including its handling of code-TLB eviction and table reuse.
+const INDIRECT_SITE_CAPACITY: usize = 4096;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct IndirectSiteEntry {
+    site_and_flags: u64,
+    eip: u32,
+    epoch: u32,
+    packed: i32,
+}
+
+static mut INDIRECT_SITE_CACHE: [IndirectSiteEntry; INDIRECT_SITE_CAPACITY] =
+    [IndirectSiteEntry { site_and_flags: 0, eip: 0, epoch: 0, packed: 0 }; INDIRECT_SITE_CAPACITY];
+
+#[derive(Clone, Copy)]
+struct IndirectSiteProbe {
+    address: u32,
+    tag: i64,
+}
+
+impl IndirectSiteProbe {
+    fn new(physical_site: u32, state_flags: CachedStateFlags) -> Self {
+        let index = (physical_site ^ (physical_site >> 12) ^ (physical_site >> 24)) as usize
+            & (INDIRECT_SITE_CAPACITY - 1);
+        Self {
+            address: std::ptr::addr_of!(INDIRECT_SITE_CACHE) as u32
+                + (index * std::mem::size_of::<IndirectSiteEntry>()) as u32,
+            tag: ((physical_site as u64) << 32 | state_flags.to_u32() as u64) as i64,
+        }
+    }
+
+    fn gen_fill(self, builder: &mut WasmBuilder, packed: &WasmLocal) {
+        builder.const_i32(self.address as i32);
+        builder.const_i64(self.tag);
+        builder.store_aligned_i64(0);
+        builder.const_i32(self.address as i32);
+        codegen::gen_get_eip(builder);
+        builder.store_aligned_i32(8);
+        builder.const_i32(self.address as i32);
+        builder.load_fixed_i32(std::ptr::addr_of!(RET_CACHE_EPOCH) as u32);
+        builder.store_aligned_i32(12);
+        builder.const_i32(self.address as i32);
+        builder.get_local(packed);
+        builder.store_aligned_i32(16);
+    }
+}
+
 static mut RET_CACHE_MASK: usize = 512 - 1;
 // Index derivation (set_jit_config idx 26): 0 = stock `virt >> 2`, which uses only bits
 // 2..2+log2(size) — inside one 4 KiB page that is fine, but indirect targets scattered over
@@ -2946,6 +3003,7 @@ pub fn ret_cache_invalidate_all() {
             for e in RET_CACHE.iter_mut() {
                 e.packed = -1;
             }
+            std::ptr::write_bytes(std::ptr::addr_of_mut!(INDIRECT_SITE_CACHE), 0, 1);
             RET_CACHE_EPOCH = 1;
         }
     }
@@ -7460,8 +7518,12 @@ fn gen_chain_or_exit_to_known_successor(
 /// Attribute this activation's local guest-instruction count to its module at a real
 /// module exit. Cross-module chain exits fold the same operation into their existing
 /// lookup helper to avoid a second wasm call on the hottest edge.
-fn gen_ret_memo_inline_probe(ctx: &mut JitContext, state_flags: CachedStateFlags) {
-    if !unsafe { JIT_RET_MEMO_INLINE } || unsafe { JIT_TIER2_THRESHOLD } != 0 {
+fn gen_ret_memo_inline_probe(
+    ctx: &mut JitContext,
+    state_flags: CachedStateFlags,
+    site: Option<IndirectSiteProbe>,
+) {
+    if (site.is_none() && !unsafe { JIT_RET_MEMO_INLINE }) || unsafe { JIT_TIER2_THRESHOLD } != 0 {
         return;
     }
     let miss = ctx.builder.block_void();
@@ -7470,8 +7532,10 @@ fn gen_ret_memo_inline_probe(ctx: &mut JitContext, state_flags: CachedStateFlags
     ctx.builder.br_if(miss);
     ctx.builder.load_fixed_i32(std::ptr::addr_of!(WRONG_ENTRY_REFUSE) as u32);
     ctx.builder.br_if(miss);
-    ctx.builder.load_fixed_u8(std::ptr::addr_of!(RET_CACHE_HASH_MIX) as u32);
-    ctx.builder.br_if(miss);
+    if site.is_none() {
+        ctx.builder.load_fixed_u8(std::ptr::addr_of!(RET_CACHE_HASH_MIX) as u32);
+        ctx.builder.br_if(miss);
+    }
 
     let hp = unsafe { hypercall::hp_ptr() as u32 };
     ctx.builder.load_fixed_i32(hp);
@@ -7494,41 +7558,60 @@ fn gen_ret_memo_inline_probe(ctx: &mut JitContext, state_flags: CachedStateFlags
     ctx.builder.load_fixed_u8(global_pointers::in_hlt as u32);
     ctx.builder.br_if(miss);
 
-    ctx.builder.const_i32(std::ptr::addr_of!(RET_CACHE) as u32 as i32);
-    ctx.builder.load_fixed_i32(global_pointers::instruction_pointer as u32);
-    let eip = ctx.builder.tee_new_local();
-    ctx.builder.const_i32(2);
-    ctx.builder.shr_u_i32();
-    ctx.builder.load_fixed_i32(std::ptr::addr_of!(RET_CACHE_MASK) as u32);
-    ctx.builder.and_i32();
-    ctx.builder.const_i32(std::mem::size_of::<RetMemo>() as i32);
-    ctx.builder.mul_i32();
-    ctx.builder.add_i32();
-    let entry = ctx.builder.set_new_local();
+    let packed = if let Some(site) = site {
+        ctx.builder.load_fixed_i32(site.address + 8);
+        codegen::gen_get_eip(ctx.builder);
+        ctx.builder.ne_i32();
+        ctx.builder.br_if(miss);
+        ctx.builder.load_fixed_i64(site.address);
+        ctx.builder.const_i64(site.tag);
+        ctx.builder.ne_i64();
+        ctx.builder.br_if(miss);
+        ctx.builder.load_fixed_i32(site.address + 12);
+        ctx.builder.load_fixed_i32(std::ptr::addr_of!(RET_CACHE_EPOCH) as u32);
+        ctx.builder.ne_i32();
+        ctx.builder.br_if(miss);
+        ctx.builder.load_fixed_i32(site.address + 16);
+        ctx.builder.set_new_local()
+    }
+    else {
+        ctx.builder.const_i32(std::ptr::addr_of!(RET_CACHE) as u32 as i32);
+        ctx.builder.load_fixed_i32(global_pointers::instruction_pointer as u32);
+        let eip = ctx.builder.tee_new_local();
+        ctx.builder.const_i32(2);
+        ctx.builder.shr_u_i32();
+        ctx.builder.load_fixed_i32(std::ptr::addr_of!(RET_CACHE_MASK) as u32);
+        ctx.builder.and_i32();
+        ctx.builder.const_i32(std::mem::size_of::<RetMemo>() as i32);
+        ctx.builder.mul_i32();
+        ctx.builder.add_i32();
+        let entry = ctx.builder.set_new_local();
 
-    ctx.builder.get_local(&entry);
-    ctx.builder.load_aligned_i32(0);
-    ctx.builder.get_local(&eip);
-    ctx.builder.ne_i32();
-    ctx.builder.br_if(miss);
-    ctx.builder.free_local(eip);
-    ctx.builder.get_local(&entry);
-    ctx.builder.load_aligned_i32(4);
-    ctx.builder.const_i32(state_flags.to_u32() as i32);
-    ctx.builder.ne_i32();
-    ctx.builder.br_if(miss);
-    ctx.builder.get_local(&entry);
-    ctx.builder.load_aligned_i32(12);
-    ctx.builder.load_fixed_i32(std::ptr::addr_of!(RET_CACHE_EPOCH) as u32);
-    ctx.builder.ne_i32();
-    ctx.builder.br_if(miss);
-    ctx.builder.get_local(&entry);
-    ctx.builder.load_aligned_i32(8);
-    let packed = ctx.builder.tee_new_local();
-    ctx.builder.const_i32(0);
-    ctx.builder.lt_i32();
-    ctx.builder.br_if(miss);
-    ctx.builder.free_local(entry);
+        ctx.builder.get_local(&entry);
+        ctx.builder.load_aligned_i32(0);
+        ctx.builder.get_local(&eip);
+        ctx.builder.ne_i32();
+        ctx.builder.br_if(miss);
+        ctx.builder.free_local(eip);
+        ctx.builder.get_local(&entry);
+        ctx.builder.load_aligned_i32(4);
+        ctx.builder.const_i32(state_flags.to_u32() as i32);
+        ctx.builder.ne_i32();
+        ctx.builder.br_if(miss);
+        ctx.builder.get_local(&entry);
+        ctx.builder.load_aligned_i32(12);
+        ctx.builder.load_fixed_i32(std::ptr::addr_of!(RET_CACHE_EPOCH) as u32);
+        ctx.builder.ne_i32();
+        ctx.builder.br_if(miss);
+        ctx.builder.get_local(&entry);
+        ctx.builder.load_aligned_i32(8);
+        let packed = ctx.builder.tee_new_local();
+        ctx.builder.const_i32(0);
+        ctx.builder.lt_i32();
+        ctx.builder.br_if(miss);
+        ctx.builder.free_local(entry);
+        packed
+    };
 
     ctx.builder.get_local(&packed);
     ctx.builder.const_i32(16);
@@ -7539,7 +7622,12 @@ fn gen_ret_memo_inline_probe(ctx: &mut JitContext, state_flags: CachedStateFlags
     gen_direct_chain_entry_accounting(ctx, &table_index);
     ctx.builder.free_local(table_index);
     codegen::gen_dispatch_stat_increment(ctx.builder, stat::RET_CHAIN_HIT);
-    codegen::gen_dispatch_stat_increment(ctx.builder, stat::RET_MEMO_HIT);
+    codegen::gen_dispatch_stat_increment(ctx.builder, if site.is_some() {
+        stat::INDIRECT_SITE_CACHE_HIT
+    }
+    else {
+        stat::RET_MEMO_HIT
+    });
 
     ctx.builder.get_local(&packed);
     ctx.builder.const_i32(0xFFFF);
@@ -8123,7 +8211,13 @@ fn jit_generate_module(
                             codegen::gen_move_registers_from_locals_to_memory(ctx);
                             codegen::gen_update_instruction_counter(ctx);
 
-                            gen_ret_memo_inline_probe(ctx, state_flags);
+                            let site = if unsafe { JIT_INDIRECT_SITE_CACHE && JIT_TIER2_THRESHOLD == 0 } {
+                                Some(IndirectSiteProbe::new(block.last_instruction_addr, state_flags))
+                            }
+                            else {
+                                None
+                            };
+                            gen_ret_memo_inline_probe(ctx, state_flags, site);
 
                             ctx.builder.const_i32(state_flags.to_u32() as i32);
                             ctx.builder.const_i32(ctx.wasm_table_index as i32);
@@ -8139,6 +8233,9 @@ fn jit_generate_module(
                             ctx.builder.const_i32(0);
                             ctx.builder.ge_i32();
                             ctx.builder.if_void();
+                            if let Some(site) = site {
+                                site.gen_fill(ctx.builder, &packed_target);
+                            }
                             ctx.builder.get_local(&packed_target);
                             ctx.builder.const_i32(0xFFFF);
                             ctx.builder.and_i32();
@@ -10200,6 +10297,9 @@ fn jit_codegen_fingerprint() -> u64 {
         }
         if JIT_OUT_DIRECT {
             add(0x7A11_0035);
+        }
+        if JIT_INDIRECT_SITE_CACHE {
+            add(0x7A11_0036);
         }
         if JIT_THRESHOLD != JIT_THRESHOLD_DEFAULT {
             add(0x7A11_0034);

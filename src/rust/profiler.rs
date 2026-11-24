@@ -212,6 +212,7 @@ pub enum stat {
     RET_CHAIN_BUDGET,
     X87_RUN_FAST,
     X87_RUN_SLOW,
+    INDIRECT_SITE_CACHE_HIT,
 }
 
 #[allow(non_upper_case_globals)]
@@ -296,6 +297,7 @@ pub fn profiler_dispatch_stat_get(index: u32) -> f64 {
         26 => stat::PERM_MAP_READ_MISS,
         27 => stat::X87_RUN_FAST,
         28 => stat::X87_RUN_SLOW,
+        29 => stat::INDIRECT_SITE_CACHE_HIT,
         _ => return 0.0,
     };
     unsafe { stat_array[stat as usize] as f64 }
