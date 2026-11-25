@@ -20,9 +20,10 @@
 //   esi = fault count (must be == number of cases)
 //   edi = marker_errors | cr2_errors<<8 | value_errors<<16   (must be 0)
 //
-//   node tests/jit-fpu-pagefault-repro.mjs [path-to-libv86.mjs]
+//   node tests/jit-fpu-pagefault-repro.mjs [path-to-libv86.mjs] [path-to-v86.wasm]
 
 const LIB = process.argv[2] || "../build/libv86.mjs";
+const WASM = process.argv[3];
 const { V86 } = await import(LIB.startsWith(".") || LIB.startsWith("/") || /^[A-Za-z]:/.test(LIB) ? LIB : "./" + LIB);
 
 const BASE = 0x100000, ENTRY_OFF = 0x20;
@@ -34,19 +35,22 @@ const DATA = 0x220000;             // result/variable page (always mapped)
 const D_FAULTS = DATA + 0, D_EXPECT_EBX = DATA + 4, D_MARKER_ERR = DATA + 8;
 const D_CR2_ERR = DATA + 12, D_FILD_SRC = DATA + 16, D_CW_TMP = DATA + 20;
 const D_VALUE_ERR = DATA + 24, D_INT_TMP = DATA + 28;
+const D_IRQS = DATA + 32, D_IRQ_EIP = DATA + 36;
 const WARM = 60000;
 const MEM_SIZE = 16 * 1024 * 1024, TIMEOUT_MS = 30000;
+const MMIO = 0xA0000, MMIO_SIZE = 0x20000, SMC_FN = BASE + 0x1000;
+const IRQ_HANDLER_OFF = 0xF90, ARM_PORT = 0x9981;
 
 // static tables inside the image (first page)
 const GDT_OFF = 0xE00, GDTR_OFF = 0xE20, IDT_OFF = 0xE30, IDTR_OFF = 0xEB8;
 const PF_HANDLER_OFF = 0xF00;      // #PF handler, fixed offset
 
-const N_CASES = 10;
+const N_CASES = 11;
 const SENTINEL = 0x5E9714E1;
 
 function build_image()
 {
-    const buf = new Uint8Array(0x1000);
+    const buf = new Uint8Array(0x2000);
     const dv = new DataView(buf.buffer);
     const MAGIC = 0x1BADB002, FLAGS = 0x10000;
     dv.setUint32(0x00, MAGIC, true);
@@ -54,7 +58,7 @@ function build_image()
     dv.setUint32(0x08, (-(MAGIC + FLAGS)) >>> 0, true);
     dv.setUint32(0x0c, BASE, true);
     dv.setUint32(0x10, BASE, true);
-    dv.setUint32(0x14, BASE + 0x1000, true);
+    dv.setUint32(0x14, BASE + buf.length, true);
     dv.setUint32(0x18, BASE + 0x4000, true);
     dv.setUint32(0x1c, BASE + ENTRY_OFF, true);
 
@@ -76,6 +80,12 @@ function build_image()
     dv.setUint16(e14 + 2, 0x08, true);
     buf[e14 + 4] = 0; buf[e14 + 5] = 0x8E;
     dv.setUint16(e14 + 6, H >>> 16, true);
+    const irqGate = IDT_OFF + 13 * 8;                    // PIC offset 8 + IRQ 5
+    const ih = BASE + IRQ_HANDLER_OFF;
+    dv.setUint16(irqGate, ih & 0xFFFF, true);
+    dv.setUint16(irqGate + 2, 0x08, true);
+    buf[irqGate + 5] = 0x8E;
+    dv.setUint16(irqGate + 6, ih >>> 16, true);
     dv.setUint16(IDTR_OFF, 16 * 8 - 1, true);
     dv.setUint32(IDTR_OFF + 2, BASE + IDT_OFF, true);
 
@@ -127,6 +137,7 @@ function build_image()
         emit(0x74, 0x06);                              // je +6
         emit(0xFF, 0x05); u32(D_VALUE_ERR);            // inc dword [value_errors]
     };
+    const call = (addr) => { emit(0xE8); u32(addr - (BASE + o + 4)); };
     // one hot-loop case; core(addrRegIsEdi) emits the op using [edx] (or [edi])
     const run_case = (marker, fault_addr, core, use_edi) => {
         emit(0xC7, 0x05); u32(D_EXPECT_EBX); u32(marker);
@@ -234,6 +245,61 @@ function build_image()
     emit(0x25); u32(0x3800);                           // and eax, TOP: the stack is balanced
     value_err_if_ne();
 
+    // ---- case 11: FISTP m32 spans the unmapped page, followed by another x87 load ----
+    // On a rejected run guard the ordinary instructions replay from the start.
+    // The failed FISTP must not consume ST(0); after #PF/iret it stores 1 and pops once.
+    unmap();
+    run_case(0xC0DE00B0, FAULT_PAGE - 2, () => {
+        emit(0xD9, 0xE8);                             // fld1
+        emit(0xDB, 0x1A);                             // fistp dword [edx]
+        emit(0xD9, 0xE8, 0xDD, 0xD8);                // fld1; fstp st0
+    });
+    emit(0x81, 0x3D); u32(FAULT_PAGE - 2); u32(1);
+    value_err_if_ne();
+    emit(0xDF, 0xE0, 0x25); u32(0x3800);              // fnstsw ax; and eax, TOP
+    value_err_if_ne();
+
+    // FISTP followed by aliased FILD must perform exactly one MMIO write, then one read.
+    run_case(0xC0DE00C0, MMIO, () => {
+        emit(0xD9, 0xE8, 0xDB, 0x1A, 0xDB, 0x02, 0xDB, 0x1D);
+        u32(D_INT_TMP);
+    });
+    emit(0x81, 0x3D); u32(D_INT_TMP); u32(1);
+    value_err_if_ne();
+
+    // Warm a separate executable page, then change its MOV immediate with FISTP.
+    // The write has to invalidate the cached code before the next call sees it.
+    buf.set([0xB8, 0xC3, 0x5E, 0x17, 0xA1, 0xC3], SMC_FN - BASE);
+    emit(0xB9); u32(WARM);
+    const smcWarm = o;
+    call(SMC_FN);
+    emit(0x49, 0x75, (smcWarm - (o + 3)) & 0xff);
+    emit(0x3D); u32(0xA1175EC3);
+    value_err_if_ne();
+    run_case(0xC0DE00D0, SMC_FN + 1, () => {
+        emit(0xD9, 0xE8, 0xDB, 0x1A, 0xD9, 0xE8, 0xDD, 0xD8);
+    });
+    call(SMC_FN);
+    emit(0x3D); u32(1);
+    value_err_if_ne();
+
+    // Pending hardware IRQ must see exactly one instruction after STI.
+    emit(0xFA);                                        // cli
+    for (const [port,value] of [[0x20,0x11],[0x21,0x08],[0x21,0x04],[0x21,0x01],[0x21,0xDF]]) {
+        emit(0xB0,value,0xE6,port);
+    }
+    emit(0xC7,0x05); u32(D_IRQ_EIP);
+    const irqEipFixup=o; u32(0);
+    emit(0xB9); u32(WARM);
+    const irqWarm=o;
+    emit(0xD9,0xE8,0x83,0xF9,0x01,0x75,0x05);         // fld1; cmp ecx,1; jne +5
+    emit(0x66,0xBA,ARM_PORT&255,ARM_PORT>>>8,0xEE);     // host raises IRQ5 with IF=0
+    emit(0xFB,0xDB,0x1D); u32(D_INT_TMP);              // sti; fistp dword [tmp]
+    dv.setUint32(irqEipFixup,BASE+o,true);
+    emit(0xD9,0xE8,0xDD,0xD8,0xFA,0x49,0x75,(irqWarm-(o+8))&255);
+    emit(0x81,0x3D); u32(D_IRQS); u32(1);
+    value_err_if_ne();
+
     // ---- results -> registers; halt ----
     emit(0x8B, 0x35); u32(D_FAULTS);                   // mov esi, [faults]
     emit(0x8B, 0x3D); u32(D_MARKER_ERR);               // mov edi, [marker_errors]
@@ -270,32 +336,55 @@ function build_image()
     emit(0x58);                                        // pop eax
     emit(0x83, 0xC4, 0x04);                            // add esp, 4 (error code)
     emit(0xCF);                                        // iretd
+    if(o>IRQ_HANDLER_OFF) throw new Error("PF handler overlaps IRQ handler");
+
+    o=IRQ_HANDLER_OFF;
+    emit(0x50,0x8B,0x44,0x24,0x04,0x3B,0x05); u32(D_IRQ_EIP);
+    value_err_if_ne();                                 // saved EIP must be the following FLD
+    emit(0xDF,0xE0,0x25); u32(0x3800);
+    value_err_if_ne();                                 // FISTP popped, next FLD not yet executed
+    emit(0x81,0x3D); u32(D_INT_TMP); u32(1);
+    value_err_if_ne();
+    emit(0xFF,0x05); u32(D_IRQS);
+    emit(0xB0,0x20,0xE6,0x20,0x58,0xCF);              // EOI; pop eax; iretd
 
     return buf;
 }
 
-function run({ jit, relaxed = null, m80 = 0 })
+function run({ jit, relaxed = null, m80 = 0, x87Runs = false })
 {
     return new Promise((resolve) => {
         const buf = build_image();
-        const emulator = new V86({ autostart: false, memory_size: MEM_SIZE,
+        const emulator = new V86({ autostart: false, memory_size: MEM_SIZE, ...(WASM ? { wasm_path: WASM } : {}),
                                    disable_jit: jit ? 0 : 1, log_level: 0 });
+        const io = [];
         let halted = false, timer;
         const finish = (status) => {
             clearTimeout(timer);
             try { emulator.stop(); } catch(e) {}
             const cpu = emulator.v86.cpu;
-            resolve({ status, faults: cpu.reg32[6] >>> 0, errors: cpu.reg32[7] >>> 0 });
+            resolve({ status, faults: cpu.reg32[6] >>> 0, errors: cpu.reg32[7] >>> 0, io:io.join(",") });
         };
         emulator.bus.register("cpu-event-halt", () => { halted = true; finish("halt"); });
         emulator.add_listener("emulator-loaded", () => {
             const cpu = emulator.v86.cpu;
             cpu.reboot_internal(); cpu.reset_memory();
+            let latch = 0;
+            cpu.io.mmap_register(MMIO, MMIO_SIZE,
+                () => { io.push("r8"); return 0; },
+                () => { io.push("w8"); },
+                address => { if(address===MMIO) io.push("r"+latch); return latch; },
+                (address,value) => { if(address===MMIO) io.push("w"+value); latch=value; });
+            cpu.io.register_write(ARM_PORT,cpu,() => cpu.device_raise_irq(5));
             cpu.load_multiboot(buf.buffer);
             // Arm the exact identity-mapped pages before JIT compilation. INVLPG in the
             // guest must clear FAULT_PAGE again, so the last iteration takes a real #PF.
             const ex = cpu.wm.exports;
             if(relaxed !== null) ex.set_relaxed_fpu(relaxed ? 1 : 0);
+            if(x87Runs) {
+                ex.set_jit_x87_runs(1);
+                ex.set_jit_x87_run_guard_share(1);
+            }
             if(m80) {
                 if(!ex.set_jit_x87_m80_inline) throw new Error("set_jit_x87_m80_inline missing");
                 ex.set_jit_x87_m80_inline(m80);
@@ -311,7 +400,7 @@ function run({ jit, relaxed = null, m80 = 0 })
     });
 }
 
-const ok = (r) => r.status === "halt" && r.faults === N_CASES && r.errors === 0;
+const ok = (r) => r.status === "halt" && r.faults === N_CASES && r.errors === 0 && r.io === "w1,r1";
 const show = (l, r) => console.log(l.padEnd(14) + JSON.stringify(r) +
     (ok(r) ? "  <- ok" : "  <- FAIL (want faults=" + N_CASES + " errors=0)"));
 
@@ -326,4 +415,6 @@ const rm = await run({ jit: true, relaxed: true, m80: 1 });
 show("JIT m80 on", rm);
 const rs = await run({ jit: true, relaxed: false, m80: 1 });
 show("JIT m80 strict", rs);
-process.exit(ok(ri) && ok(rj) && ok(rr) && ok(rm) && ok(rs) ? 0 : 1);
+const rg = await run({ jit: true, relaxed: true, x87Runs: true });
+show("JIT x87 runs", rg);
+process.exit(ok(ri) && ok(rj) && ok(rr) && ok(rm) && ok(rs) && ok(rg) ? 0 : 1);

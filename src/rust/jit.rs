@@ -10897,6 +10897,7 @@ fn x87_run_decode(addr: u32) -> Option<codegen::X87RunOp> {
         (0xDA, false, 5) if rm == 1 => Some(O::ComSti(1, 2)),
         (0xDA, true, r) => binop(r).map(|op| O::BinMem(op, M::I32)),
         (0xDB, true, 0) => Some(O::PushMem(M::I32)),
+        (0xDB, true, 3) => Some(O::Fistp32),
         (0xDB, true, 5)
             if crate::cpu::fpu::get_fpu_fld80_exact_fast() != 0
                 && crate::cpu::fpu::get_fpu_fld80_relaxed() == 0 =>
@@ -10960,7 +10961,7 @@ fn x87_run_scan(start: u32, last_instruction_addr: u32, include_last: bool) -> V
         if !model.step(&op) {
             break;
         }
-        stored |= matches!(op, codegen::X87RunOp::StoreMem { .. });
+        stored |= matches!(op, codegen::X87RunOp::StoreMem { .. } | codegen::X87RunOp::Fistp32);
         ops += 1;
         run.push(codegen::X87RunInsn { addr, op });
         addr += len;

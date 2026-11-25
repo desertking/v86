@@ -6450,6 +6450,7 @@ pub enum X87RunOp {
     BinMem(FpuFastBinOp, X87RunMem),
     BinSti { op: FpuFastBinOp, sti: u32, target: u32, pop: bool },
     StoreMem { m64: bool, pop: bool },
+    Fistp32,
     StoreSti { i: u32, pop: bool },
     Fxch(u32),
     Chs,
@@ -6583,6 +6584,13 @@ impl X87RunModel {
                 if pop {
                     self.pop();
                 }
+                true
+            },
+            X87RunOp::Fistp32 => {
+                if !self.read(0) {
+                    return false;
+                }
+                self.pop();
                 true
             },
             X87RunOp::StoreSti { i, pop } => {
@@ -6815,14 +6823,7 @@ pub fn gen_x87_run(ctx: &mut JitContext, run: &[X87RunInsn]) {
     }
     else {
     for insn in run {
-        let access = match insn.op {
-            X87RunOp::PushMem(X87RunMem::M80) => Some((10, false)),
-            X87RunOp::PushMem(m) | X87RunOp::BinMem(_, m) | X87RunOp::ComMem(m, _) => {
-                Some((if m == X87RunMem::M64 { 8 } else { 4 }, false))
-            },
-            X87RunOp::StoreMem { m64, .. } => Some((if m64 { 8 } else { 4 }, true)),
-            _ => None,
-        };
+        let access = x87_run_access(&insn.op);
         let (bytes, write) = match access {
             Some(a) => a,
             None => {
@@ -7038,6 +7039,16 @@ pub fn gen_x87_run(ctx: &mut JitContext, run: &[X87RunInsn]) {
                     sim.pop();
                 }
             },
+            X87RunOp::Fistp32 => {
+                let v = value(ctx, &sim, &mut vals, &mut owned, &top, 0);
+                sim.read(0);
+                // Same rounded/indefinite result as the standalone relaxed path.
+                // A run has already guarded all RAM writes and stack inputs.
+                ctx.builder.get_local(hosts[k].as_ref().unwrap());
+                gen_fpu_round_f64_bits_to_i32(ctx, &v, false);
+                ctx.builder.store_unaligned_i32(0);
+                sim.pop();
+            },
             X87RunOp::StoreSti { i, pop } => {
                 let v = value(ctx, &sim, &mut vals, &mut owned, &top, 0);
                 sim.read(0);
@@ -7159,6 +7170,7 @@ fn x87_run_access(op: &X87RunOp) -> Option<(i32, bool)> {
             Some((if m == X87RunMem::M64 { 8 } else { 4 }, false))
         },
         X87RunOp::StoreMem { m64, .. } => Some((if m64 { 8 } else { 4 }, true)),
+        X87RunOp::Fistp32 => Some((4, true)),
         _ => None,
     }
 }
