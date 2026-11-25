@@ -1424,6 +1424,101 @@ unsafe fn gm8_pixel(acc: &WbufAccess, m: &Gm8Mask, x: i32, y: i32) -> Option<boo
     Some(*memory::mem8.add(at as usize) != 0)
 }
 
+#[inline(always)]
+unsafe fn gm8_readable_ram(acc: &WbufAccess, addr: u32, size: u32) -> bool {
+    wbuf_ok(acc, addr, size, false)
+        && !memory::in_mapped_range(addr)
+        && !memory::in_mapped_range(addr + size - 1)
+}
+
+// Absolute operands and rel32 displacements are wildcards in the runner signature.
+// Validate the rotation's dependencies at runtime, including relocated runners.
+unsafe fn gm8_rotation_matches(acc: &WbufAccess, target: u32, floor: u32, one: u32, zero: u32) -> bool {
+    let operand = |offset| wbuf_read_u32(target + offset);
+    let call = |offset: u32| (target + offset + 4).wrapping_add(operand(offset));
+    for offset in [0xB1, 0xC4, 0xD7] {
+        if operand(offset) != one {
+            return false;
+        }
+    }
+    for offset in [0xFD, 0x1B4, 0x1C7] {
+        if operand(offset) != zero {
+            return false;
+        }
+    }
+    for offset in [0x3C9, 0x3FE, 0x463, 0x498] {
+        if call(offset) != floor {
+            return false;
+        }
+    }
+    let floor_zero = wbuf_read_u32(floor + 32);
+    let trunc = floor.wrapping_add(12).wrapping_add(wbuf_read_u32(floor + 8));
+    let frac = floor.wrapping_add(30).wrapping_add(wbuf_read_u32(floor + 26));
+    if delphi_leaf_kind_virt(acc, trunc) != DELPHI_TRUNC_KIND
+        || delphi_leaf_kind_virt(acc, frac) != DELPHI_FRAC_KIND
+        || !gm8_readable_ram(acc, floor_zero, 4)
+        || wbuf_read_u32(floor_zero) != 0
+        || !gm8_readable_ram(acc, one, 4)
+        || !gm8_readable_ram(acc, zero, 4)
+    {
+        return false;
+    }
+    let pi = operand(0x2F4);
+    let divisor = operand(0x2FC);
+    if [0x317, 0x33A, 0x35D].iter().any(|&o| operand(o) != pi)
+        || [0x31F, 0x342, 0x365].iter().any(|&o| operand(o) != divisor)
+        || !gm8_readable_ram(acc, pi, 10)
+        || std::slice::from_raw_parts(memory::mem8.add(pi as usize), 10)
+            != [0x35, 0xC2, 0x68, 0x21, 0xA2, 0xDA, 0x0F, 0xC9, 0x00, 0x40]
+        || !gm8_readable_ram(acc, divisor, 4)
+        || wbuf_read_u32(divisor) != 180.0f32.to_bits()
+    {
+        return false;
+    }
+    for (first, second, opcode) in [(0x308, 0x34E, 0xFE), (0x32B, 0x371, 0xFF)] {
+        let leaf = call(first);
+        let bytes = [0x55, 0x8B, 0xEC, 0xDB, 0x6D, 0x08, 0xD9, opcode, 0x9B, 0x5D, 0xC2, 0x0C, 0x00];
+        if call(second) != leaf
+            || !gm8_readable_ram(acc, leaf, bytes.len() as u32)
+            || std::slice::from_raw_parts(memory::mem8.add(leaf as usize), bytes.len()) != bytes
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn gm8_rotation(angle: f64) -> Option<(f64, f64)> {
+    // The guest loads the m80 π above as this f64, multiplies, then divides by 180.
+    // Keep the same rounding points and use the same Wasm libm as FSIN/FCOS.
+    let radians = (-angle * std::f64::consts::PI) / 180.0;
+    if angle != 0.0 && !radians.is_normal() {
+        return None;
+    }
+    Some((radians.sin(), radians.cos()))
+}
+
+#[inline(always)]
+fn gm8_mask_coords(
+    (dx, dy): (i32, i32), (ox, oy): (i32, i32), (xs, ys): (f64, f64),
+    unscaled: bool, rotation: Option<(f64, f64)>,
+) -> Option<(i32, i32)> {
+    if unscaled {
+        return Some((dx.wrapping_add(ox), dy.wrapping_add(oy)));
+    }
+    let (mut x, mut y) = (dx as f64, dy as f64);
+    if let Some((sin, cos)) = rotation {
+        (x, y) = (x * cos + y * sin, y * cos - x * sin);
+    }
+    x = x / xs + ox as f64;
+    y = y / ys + oy as f64;
+    // A subnormal can take a different m80 conversion path in the JIT.
+    if rotation.is_some() && (x.is_subnormal() || y.is_subnormal()) {
+        return None;
+    }
+    Some((gm8_floor(x)?, gm8_floor(y)?))
+}
+
 unsafe fn gm8_collision(acc: &WbufAccess, esp: u32, target: u32) -> i32 {
     if !GM8_COLLISION_HLE {
         return gm8_miss(0);
@@ -1475,13 +1570,26 @@ unsafe fn gm8_collision(acc: &WbufAccess, esp: u32, target: u32) -> i32 {
         if [xs1, ys1, a1, xs2, ys2, a2].iter().any(|v| v.is_nan()) {
             return gm8_miss(5);
         }
-        if a1 != 0.0 || a2 != 0.0 {
-            return gm8_miss(6);
-        }
-        let unscaled = xs1 == 1.0 && xs2 == 1.0 && ys1 == 1.0 && ys2 == 1.0;
+        let rotated = a1 != 0.0 || a2 != 0.0;
+        let unscaled = !rotated && xs1 == 1.0 && xs2 == 1.0 && ys1 == 1.0 && ys2 == 1.0;
         if !unscaled && (xs1 == 0.0 || ys1 == 0.0 || xs2 == 0.0 || ys2 == 0.0) {
             return gm8_miss(5);
         }
+        let (rotation1, rotation2) = if rotated {
+            if !gm8_rotation_matches(acc, target, floor_target, one_addr, zero_addr) {
+                return gm8_miss(6);
+            }
+            if ![xs1, ys1, xs2, ys2].iter().all(|v| v.is_normal()) {
+                return gm8_miss(5);
+            }
+            match (gm8_rotation(a1), gm8_rotation(a2)) {
+                (Some(r1), Some(r2)) => (Some(r1), Some(r2)),
+                _ => return gm8_miss(5),
+            }
+        }
+        else {
+            (None, None)
+        };
         let i = |o: u32| wbuf_read_u32(arg(o)) as i32;
         let (y1, ox1, oy1, x2, y2, ox2, oy2) = (i(0x58), i(0x54), i(0x50), i(0x2C), i(0x28), i(0x24), i(0x20));
         let m1 = match gm8_mask(acc, mask1) {
@@ -1493,55 +1601,33 @@ unsafe fn gm8_collision(acc: &WbufAccess, esp: u32, target: u32) -> i32 {
             None => return gm8_miss(4),
         };
         let mut hit = 0;
-        if right >= left && bottom >= top_y {
-            let mut x = left;
-            'outer: loop {
-                let mut y = top_y;
-                loop {
-                    let (p1x, p1y, p2x, p2y) = if unscaled {
-                        (
-                            x.wrapping_sub(x1).wrapping_add(ox1),
-                            y.wrapping_sub(y1).wrapping_add(oy1),
-                            x.wrapping_sub(x2).wrapping_add(ox2),
-                            y.wrapping_sub(y2).wrapping_add(oy2),
-                        )
-                    }
-                    else {
-                        let f = |a: i32, s: f64, o: i32| gm8_floor(a as f64 / s + o as f64);
-                        let p1x = match f(x.wrapping_sub(x1), xs1, ox1) { Some(v) => v, None => return gm8_miss(5) };
-                        let p1y = match f(y.wrapping_sub(y1), ys1, oy1) { Some(v) => v, None => return gm8_miss(5) };
-                        match gm8_pixel(acc, &m1, p1x, p1y) {
-                            Some(true) => {},
-                            Some(false) => {
-                                if y == bottom { break; }
-                                y += 1;
-                                continue;
-                            },
-                            None => return gm8_miss(4),
-                        }
-                        let p2x = match f(x.wrapping_sub(x2), xs2, ox2) { Some(v) => v, None => return gm8_miss(5) };
-                        let p2y = match f(y.wrapping_sub(y2), ys2, oy2) { Some(v) => v, None => return gm8_miss(5) };
-                        (p1x, p1y, p2x, p2y)
+        if top_y <= bottom {
+            'outer: for x in left..=right {
+                for y in top_y..=bottom {
+                    let Some((p1x, p1y)) = gm8_mask_coords(
+                        (x.wrapping_sub(x1), y.wrapping_sub(y1)), (ox1, oy1), (xs1, ys1), unscaled, rotation1,
+                    ) else {
+                        return gm8_miss(5);
                     };
-                    let first = match gm8_pixel(acc, &m1, p1x, p1y) {
-                        Some(v) => v,
+                    match gm8_pixel(acc, &m1, p1x, p1y) {
+                        Some(true) => {},
+                        Some(false) => continue,
                         None => return gm8_miss(4),
-                    };
-                    if first {
-                        match gm8_pixel(acc, &m2, p2x, p2y) {
-                            Some(true) => {
-                                hit = 1;
-                                break 'outer;
-                            },
-                            Some(false) => {},
-                            None => return gm8_miss(4),
-                        }
                     }
-                    if y == bottom { break; }
-                    y += 1;
+                    let Some((p2x, p2y)) = gm8_mask_coords(
+                        (x.wrapping_sub(x2), y.wrapping_sub(y2)), (ox2, oy2), (xs2, ys2), unscaled, rotation2,
+                    ) else {
+                        return gm8_miss(5);
+                    };
+                    match gm8_pixel(acc, &m2, p2x, p2y) {
+                        Some(true) => {
+                            hit = 1;
+                            break 'outer;
+                        },
+                        Some(false) => {},
+                        None => return gm8_miss(4),
+                    }
                 }
-                if x == right { break; }
-                x += 1;
             }
         }
         hit
