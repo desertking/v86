@@ -671,6 +671,416 @@ pub unsafe fn jit_delphi_call_fallback_reason(i: u32) -> u32 { DELPHI_FALLBACK_R
 #[no_mangle]
 pub unsafe fn jit_delphi_call_last_miss_target() -> u32 { DELPHI_LAST_MISS_TARGET }
 
+static mut DELPHI_RTL_FUSION: bool = false;
+static mut DELPHI_RTL_HITS: u32 = 0;
+static mut DELPHI_RTL_FALLBACKS: u32 = 0;
+#[no_mangle]
+pub fn set_jit_delphi_rtl_fusion(on: u32) { unsafe { DELPHI_RTL_FUSION = on != 0 } }
+#[no_mangle]
+pub fn get_jit_delphi_rtl_fusion() -> u32 { unsafe { DELPHI_RTL_FUSION as u32 } }
+#[no_mangle]
+pub unsafe fn jit_delphi_rtl_hits() -> u32 { DELPHI_RTL_HITS }
+#[no_mangle]
+pub unsafe fn jit_delphi_rtl_fallbacks() -> u32 { DELPHI_RTL_FALLBACKS }
+
+const RTL_INIT_RECORD_KIND: i32 = 4;
+const RTL_INIT_ARRAY_KIND: i32 = 5;
+const RTL_FIN_RECORD_KIND: i32 = 6;
+const RTL_FIN_ARRAY_KIND: i32 = 7;
+
+const RTL_INIT_RECORD: [u8; 47] = [
+    0x31, 0xc9, 0x53, 0x8a, 0x4a, 0x01, 0x56, 0x57, 0x89, 0xc3, 0x8d, 0x74, 0x11, 0x0a, 0x8b, 0x7c, 0x11, 0x06, 0x8b, 0x16,
+    0x8b, 0x46, 0x04, 0x01, 0xd8, 0x8b, 0x12, 0xb9, 0x01, 0x00, 0x00, 0x00, 0xe8, 0x0b, 0x00, 0x00, 0x00, 0x83, 0xc6, 0x08,
+    0x4f, 0x7f, 0xe7, 0x5f, 0x5e, 0x5b, 0xc3,
+];
+const RTL_INIT_ARRAY: [u8; 159] = [
+    0x85, 0xc9, 0x0f, 0x84, 0x8a, 0x00, 0x00, 0x00, 0x53, 0x56, 0x57, 0x89, 0xc3, 0x89, 0xd6, 0x89, 0xcf, 0x31, 0xd2, 0x8a,
+    0x06, 0x8a, 0x56, 0x01, 0x31, 0xc9, 0x3c, 0x0a, 0x74, 0x22, 0x3c, 0x0b, 0x74, 0x1e, 0x3c, 0x0c, 0x74, 0x24, 0x3c, 0x0d,
+    0x74, 0x33, 0x3c, 0x0e, 0x74, 0x4d, 0x3c, 0x0f, 0x74, 0x0e, 0x3c, 0x11, 0x74, 0x0a, 0xb0, 0x02, 0x5f, 0x5e, 0x5b, 0xe9,
+    0x60, 0xca, 0xff, 0xff, 0x89, 0x0b, 0x83, 0xc3, 0x04, 0x4f, 0x7f, 0xf8, 0xeb, 0x45, 0x89, 0x0b, 0x89, 0x4b, 0x04, 0x89,
+    0x4b, 0x08, 0x89, 0x4b, 0x0c, 0x83, 0xc3, 0x10, 0x4f, 0x7f, 0xef, 0xeb, 0x32, 0x55, 0x89, 0xd5, 0x8b, 0x54, 0x2e, 0x0a,
+    0x89, 0xd8, 0x03, 0x5c, 0x2e, 0x02, 0x8b, 0x4c, 0x2e, 0x06, 0x8b, 0x12, 0xe8, 0x8b, 0xff, 0xff, 0xff, 0x4f, 0x7f, 0xe8,
+    0x5d, 0xeb, 0x14, 0x55, 0x89, 0xd5, 0x89, 0xd8, 0x03, 0x5c, 0x2e, 0x02, 0x89, 0xf2, 0xe8, 0x45, 0xff, 0xff, 0xff, 0x4f,
+    0x7f, 0xf0, 0x5d, 0x5f, 0x5e, 0x5b, 0xc3, 0x90, 0xb9, 0x01, 0x00, 0x00, 0x00, 0xe9, 0x62, 0xff, 0xff, 0xff, 0xc3,
+];
+const RTL_INIT_ARRAY_WILD: [(usize, usize); 1] = [(60, 64)];
+const RTL_FIN_RECORD: [u8; 49] = [
+    0x31, 0xc9, 0x53, 0x8a, 0x4a, 0x01, 0x56, 0x57, 0x89, 0xc3, 0x8d, 0x74, 0x11, 0x0a, 0x8b, 0x7c, 0x11, 0x06, 0x8b, 0x16,
+    0x8b, 0x46, 0x04, 0x01, 0xd8, 0x8b, 0x12, 0xb9, 0x01, 0x00, 0x00, 0x00, 0xe8, 0x27, 0x00, 0x00, 0x00, 0x83, 0xc6, 0x08,
+    0x4f, 0x7f, 0xe7, 0x89, 0xd8, 0x5f, 0x5e, 0x5b, 0xc3,
+];
+const RTL_FIN_ARRAY: [u8; 234] = [
+    0x83, 0xf9, 0x00, 0x0f, 0x84, 0xe0, 0x00, 0x00, 0x00, 0x50, 0x53, 0x56, 0x57, 0x89, 0xc3, 0x89, 0xd6, 0x89, 0xcf, 0x31,
+    0xd2, 0x8a, 0x06, 0x8a, 0x56, 0x01, 0x3c, 0x0a, 0x74, 0x25, 0x3c, 0x0b, 0x74, 0x3e, 0x3c, 0x0c, 0x74, 0x51, 0x3c, 0x0d,
+    0x74, 0x5c, 0x3c, 0x0e, 0x74, 0x76, 0x3c, 0x0f, 0x0f, 0x84, 0x84, 0x00, 0x00, 0x00, 0x3c, 0x11, 0x0f, 0x84, 0x8b, 0x00,
+    0x00, 0x00, 0xe9, 0x97, 0x00, 0x00, 0x00, 0x83, 0xf9, 0x01, 0x89, 0xd8, 0x7f, 0x0a, 0xe8, 0xb1, 0xf3, 0xff, 0xff, 0xe9,
+    0x91, 0x00, 0x00, 0x00, 0x89, 0xca, 0xe8, 0xc9, 0xf3, 0xff, 0xff, 0xe9, 0x85, 0x00, 0x00, 0x00, 0x83, 0xf9, 0x01, 0x89,
+    0xd8, 0x7f, 0x07, 0xe8, 0xc8, 0xfb, 0xff, 0xff, 0xeb, 0x77, 0x89, 0xca, 0xe8, 0xd7, 0xfb, 0xff, 0xff, 0xeb, 0x6e, 0x89,
+    0xd8, 0x83, 0xc3, 0x10, 0xe8, 0x67, 0xff, 0xff, 0xff, 0x4f, 0x7f, 0xf3, 0xeb, 0x5f, 0x55, 0x89, 0xd5, 0x8b, 0x54, 0x2e,
+    0x0a, 0x89, 0xd8, 0x03, 0x5c, 0x2e, 0x02, 0x8b, 0x4c, 0x2e, 0x06, 0x8b, 0x12, 0xe8, 0x62, 0xff, 0xff, 0xff, 0x4f, 0x7f,
+    0xe8, 0x5d, 0xeb, 0x41, 0x55, 0x89, 0xd5, 0x89, 0xd8, 0x03, 0x5c, 0x2e, 0x02, 0x89, 0xf2, 0xe8, 0x00, 0xff, 0xff, 0xff,
+    0x4f, 0x7f, 0xf0, 0x5d, 0xeb, 0x2b, 0x89, 0xd8, 0x83, 0xc3, 0x04, 0xe8, 0x18, 0x10, 0x00, 0x00, 0x4f, 0x7f, 0xf3, 0xeb,
+    0x1c, 0x89, 0xd8, 0x89, 0xf2, 0x83, 0xc3, 0x04, 0xe8, 0x23, 0x09, 0x00, 0x00, 0x4f, 0x7f, 0xf1, 0xeb, 0x0b, 0x5f, 0x5e,
+    0x5b, 0x58, 0xb0, 0x02, 0xe9, 0xcf, 0xc8, 0xff, 0xff, 0x5f, 0x5e, 0x5b, 0x58, 0xc3,
+];
+const RTL_FIN_ARRAY_WILD: [(usize, usize); 1] = [(225, 229)];
+const RTL_FIN_ARRAY_LSTRCLR_OFFSET: u32 = 0x4b;
+const RTL_FIN_ARRAY_DYNCLEAR_OFFSET: u32 = 0xd1;
+const RTL_LSTRCLR: [u8; 35] = [
+    0x8b, 0x10, 0x85, 0xd2, 0x74, 0x1c, 0xc7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x8b, 0x4a, 0xf8, 0x49, 0x7c, 0x10, 0xf0, 0xff,
+    0x4a, 0xf8, 0x75, 0x0a, 0x50, 0x8d, 0x42, 0xf8, 0xe8, 0x5f, 0xd4, 0xff, 0xff, 0x58, 0xc3,
+];
+const RTL_LSTRCLR_WILD: [(usize, usize); 1] = [(29, 33)];
+const RTL_DYNCLEAR: [u8; 58] = [
+    0x8b, 0x08, 0x85, 0xc9, 0x74, 0x33, 0xc7, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xff, 0x49, 0xf8, 0x75, 0x27, 0x50, 0x89,
+    0xc8, 0x31, 0xc9, 0x8a, 0x4a, 0x01, 0x8b, 0x54, 0x11, 0x06, 0x85, 0xd2, 0x74, 0x0e, 0x8b, 0x48, 0xfc, 0x85, 0xc9, 0x74,
+    0x07, 0x8b, 0x12, 0xe8, 0xd8, 0xf5, 0xff, 0xff, 0x83, 0xe8, 0x08, 0xe8, 0x50, 0xbe, 0xff, 0xff, 0x58, 0xc3,
+];
+const RTL_DYNCLEAR_WILD: [(usize, usize); 2] = [(44, 48), (52, 56)];
+
+unsafe fn rtl_bytes_match(acc: &WbufAccess, addr: u32, bytes: &[u8], wild: &[(usize, usize)]) -> bool {
+    if !wbuf_ok(acc, addr, bytes.len() as u32, false) || memory::in_mapped_range(addr) {
+        return false;
+    }
+    let base = memory::mem8.add(addr as usize);
+    for (i, &b) in bytes.iter().enumerate() {
+        if wild.iter().any(|&(s, e)| i >= s && i < e) {
+            continue;
+        }
+        if *base.add(i) != b {
+            return false;
+        }
+    }
+    true
+}
+
+unsafe fn rtl_call_target(addr: u32) -> u32 { addr.wrapping_add(5).wrapping_add(wbuf_read_u32(addr + 1)) }
+
+unsafe fn rtl_fin_array_ok(acc: &WbufAccess, fin: u32) -> bool {
+    rtl_bytes_match(acc, fin, &RTL_FIN_ARRAY, &RTL_FIN_ARRAY_WILD)
+        && rtl_bytes_match(acc, rtl_call_target(fin + RTL_FIN_ARRAY_LSTRCLR_OFFSET - 1), &RTL_LSTRCLR, &RTL_LSTRCLR_WILD)
+        && rtl_bytes_match(acc, rtl_call_target(fin + RTL_FIN_ARRAY_DYNCLEAR_OFFSET - 1), &RTL_DYNCLEAR, &RTL_DYNCLEAR_WILD)
+}
+
+unsafe fn delphi_rtl_kind(acc: &WbufAccess, target: u32) -> i32 {
+    if !DELPHI_RTL_FUSION {
+        return -1;
+    }
+    let first = match wbuf_ok(acc, target, 4, false) {
+        true => wbuf_read_u32(target),
+        false => return -1,
+    };
+    match first & 0xFFFF {
+        0xc931 => {
+            if rtl_bytes_match(acc, target, &RTL_INIT_RECORD, &[])
+                && rtl_bytes_match(acc, target + 0x30, &RTL_INIT_ARRAY, &RTL_INIT_ARRAY_WILD)
+            {
+                return RTL_INIT_RECORD_KIND;
+            }
+            if rtl_bytes_match(acc, target, &RTL_FIN_RECORD, &[]) && rtl_fin_array_ok(acc, target + 0x4c) {
+                return RTL_FIN_RECORD_KIND;
+            }
+            -1
+        },
+        0xc985 => {
+            if rtl_bytes_match(acc, target, &RTL_INIT_ARRAY, &RTL_INIT_ARRAY_WILD)
+                && rtl_bytes_match(acc, target.wrapping_sub(0x30), &RTL_INIT_RECORD, &[])
+            {
+                RTL_INIT_ARRAY_KIND
+            }
+            else {
+                -1
+            }
+        },
+        0xf983 => {
+            if rtl_fin_array_ok(acc, target) && rtl_bytes_match(acc, target.wrapping_sub(0x4c), &RTL_FIN_RECORD, &[]) {
+                RTL_FIN_ARRAY_KIND
+            }
+            else {
+                -1
+            }
+        },
+        _ => -1,
+    }
+}
+
+const RTL_MAX_DEPTH: u32 = 12;
+const RTL_MAX_SLOTS: u32 = 1 << 16;
+
+unsafe fn rtl_field_table(acc: &WbufAccess, ti: u32) -> Option<(u32, u32, u32)> {
+    if !wbuf_ok(acc, ti, 2, false) {
+        return None;
+    }
+    let name = *memory::mem8.add(ti as usize + 1) as u32;
+    let head = ti.wrapping_add(name);
+    if !wbuf_ok(acc, head + 2, 8, false) {
+        return None;
+    }
+    Some((wbuf_read_u32(head + 2), wbuf_read_u32(head + 6), head + 10))
+}
+
+unsafe fn rtl_init_array(acc: &WbufAccess, p: u32, ti: u32, count: u32, depth: u32, budget: &mut u32) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if depth > RTL_MAX_DEPTH || count > *budget || !wbuf_ok(acc, ti, 2, false) {
+        return false;
+    }
+    *budget -= count;
+    let kind = *memory::mem8.add(ti as usize);
+    match kind {
+        0x0a | 0x0b | 0x0f | 0x11 | 0x0c => {
+            let stride = if kind == 0x0c { 16 } else { 4 };
+            let bytes = match count.checked_mul(stride) {
+                Some(b) => b,
+                None => return false,
+            };
+            if !wbuf_ok(acc, p, bytes, true) {
+                return false;
+            }
+            std::ptr::write_bytes(memory::mem8.add(p as usize), 0, bytes as usize);
+            true
+        },
+        0x0d => {
+            let (size, elems, fields) = match rtl_field_table(acc, ti) {
+                Some(t) => t,
+                None => return false,
+            };
+            if !wbuf_ok(acc, fields, 4, false) {
+                return false;
+            }
+            let pp = wbuf_read_u32(fields);
+            if !wbuf_ok(acc, pp, 4, false) {
+                return false;
+            }
+            let inner = wbuf_read_u32(pp);
+            let mut q = p;
+            for _ in 0..count {
+                if !rtl_init_array(acc, q, inner, elems, depth + 1, budget) {
+                    return false;
+                }
+                q = q.wrapping_add(size);
+            }
+            true
+        },
+        0x0e => {
+            let (size, _, _) = match rtl_field_table(acc, ti) {
+                Some(t) => t,
+                None => return false,
+            };
+            let mut q = p;
+            for _ in 0..count {
+                if !rtl_init_record(acc, q, ti, depth + 1, budget) {
+                    return false;
+                }
+                q = q.wrapping_add(size);
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+unsafe fn rtl_init_record(acc: &WbufAccess, p: u32, ti: u32, depth: u32, budget: &mut u32) -> bool {
+    let (_, n, fields) = match rtl_field_table(acc, ti) {
+        Some(t) => t,
+        None => return false,
+    };
+    if n == 0 {
+        return true;
+    }
+    if n > *budget || !wbuf_ok(acc, fields, n.wrapping_mul(8), false) {
+        return false;
+    }
+    for i in 0..n {
+        let pp = wbuf_read_u32(fields + i * 8);
+        let off = wbuf_read_u32(fields + i * 8 + 4);
+        if !wbuf_ok(acc, pp, 4, false) {
+            return false;
+        }
+        if !rtl_init_array(acc, p.wrapping_add(off), wbuf_read_u32(pp), 1, depth + 1, budget) {
+            return false;
+        }
+    }
+    true
+}
+
+struct RtlRelease {
+    slots: Vec<u32>,
+    refs: Vec<(u32, u32)>,
+}
+
+impl RtlRelease {
+    fn take(&mut self, ptr: u32) -> u32 {
+        for e in self.refs.iter_mut() {
+            if e.0 == ptr {
+                e.1 += 1;
+                return e.1;
+            }
+        }
+        self.refs.push((ptr, 1));
+        1
+    }
+}
+
+unsafe fn rtl_fin_plan(acc: &WbufAccess, p: u32, ti: u32, count: u32, depth: u32, plan: &mut RtlRelease) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if depth > RTL_MAX_DEPTH || plan.slots.len() as u32 + count > RTL_MAX_SLOTS || !wbuf_ok(acc, ti, 2, false) {
+        return false;
+    }
+    let kind = *memory::mem8.add(ti as usize);
+    match kind {
+        0x0a | 0x11 => {
+            let bytes = match count.checked_mul(4) {
+                Some(b) => b,
+                None => return false,
+            };
+            if !wbuf_ok(acc, p, bytes, true) {
+                return false;
+            }
+            for i in 0..count {
+                let slot = p + i * 4;
+                let s = wbuf_read_u32(slot);
+                if s == 0 {
+                    continue;
+                }
+                let hdr = match s.checked_sub(8) {
+                    Some(h) => h,
+                    None => return false,
+                };
+                if !wbuf_ok(acc, hdr, 4, true) {
+                    return false;
+                }
+                let rc = wbuf_read_u32(hdr) as i32;
+                if kind == 0x0a && rc <= 0 {
+                    plan.slots.push(slot);
+                    continue;
+                }
+                let taken = plan.take(s) as i32;
+                if rc <= 0 || rc - taken < 1 {
+                    return false;
+                }
+                plan.slots.push(slot);
+            }
+            true
+        },
+        0x0b | 0x0f => {
+            let bytes = match count.checked_mul(4) {
+                Some(b) => b,
+                None => return false,
+            };
+            if !wbuf_ok(acc, p, bytes, false) {
+                return false;
+            }
+            (0..count).all(|i| wbuf_read_u32(p + i * 4) == 0)
+        },
+        0x0c => {
+            let bytes = match count.checked_mul(16) {
+                Some(b) => b,
+                None => return false,
+            };
+            if !wbuf_ok(acc, p, bytes, false) {
+                return false;
+            }
+            (0..count).all(|i| (wbuf_read_u32(p + i * 16) & 0xFFFF) == 0)
+        },
+        0x0d => {
+            let (size, elems, fields) = match rtl_field_table(acc, ti) {
+                Some(t) => t,
+                None => return false,
+            };
+            if !wbuf_ok(acc, fields, 4, false) {
+                return false;
+            }
+            let pp = wbuf_read_u32(fields);
+            if !wbuf_ok(acc, pp, 4, false) {
+                return false;
+            }
+            let inner = wbuf_read_u32(pp);
+            let mut q = p;
+            for _ in 0..count {
+                if !rtl_fin_plan(acc, q, inner, elems, depth + 1, plan) {
+                    return false;
+                }
+                q = q.wrapping_add(size);
+            }
+            true
+        },
+        0x0e => {
+            let (size, n, fields) = match rtl_field_table(acc, ti) {
+                Some(t) => t,
+                None => return false,
+            };
+            if n > 0 && !wbuf_ok(acc, fields, n.wrapping_mul(8), false) {
+                return false;
+            }
+            let mut q = p;
+            for _ in 0..count {
+                for f in 0..n {
+                    let pp = wbuf_read_u32(fields + f * 8);
+                    let off = wbuf_read_u32(fields + f * 8 + 4);
+                    if !wbuf_ok(acc, pp, 4, false) {
+                        return false;
+                    }
+                    if !rtl_fin_plan(acc, q.wrapping_add(off), wbuf_read_u32(pp), 1, depth + 1, plan) {
+                        return false;
+                    }
+                }
+                q = q.wrapping_add(size);
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+unsafe fn rtl_fin_apply(plan: &RtlRelease) {
+    for &slot in plan.slots.iter() {
+        let s = wbuf_read_u32(slot);
+        wbuf_write_u32(slot, 0);
+        let rc = wbuf_read_u32(s - 8) as i32;
+        if rc > 0 {
+            wbuf_write_u32(s - 8, (rc - 1) as u32);
+        }
+    }
+}
+
+unsafe fn delphi_rtl_call(acc: &WbufAccess, esp: u32, kind: i32) -> i32 {
+    let p = DELPHI_IN_EAX as u32;
+    let ti = DELPHI_IN_EDX as u32;
+    let count = DELPHI_IN_ECX as u32;
+    let ok = match kind {
+        RTL_INIT_RECORD_KIND => rtl_init_record(acc, p, ti, 0, &mut RTL_MAX_SLOTS.clone()),
+        RTL_INIT_ARRAY_KIND => rtl_init_array(acc, p, ti, count, 0, &mut RTL_MAX_SLOTS.clone()),
+        RTL_FIN_RECORD_KIND | RTL_FIN_ARRAY_KIND => {
+            let mut plan = RtlRelease { slots: Vec::new(), refs: Vec::new() };
+            let planned = if kind == RTL_FIN_RECORD_KIND {
+                wbuf_ok(acc, ti, 1, false) && *memory::mem8.add(ti as usize) == 0x0e && rtl_fin_plan(acc, p, ti, 1, 0, &mut plan)
+            }
+            else {
+                rtl_fin_plan(acc, p, ti, count, 0, &mut plan)
+            };
+            if planned {
+                rtl_fin_apply(&plan);
+            }
+            planned
+        },
+        _ => false,
+    };
+    if !ok {
+        DELPHI_RTL_FALLBACKS = DELPHI_RTL_FALLBACKS.wrapping_add(1);
+        return delphi_miss(6);
+    }
+    DELPHI_RTL_HITS = DELPHI_RTL_HITS.wrapping_add(1);
+    DELPHI_CALL_EAX = p as i32;
+    DELPHI_CALL_ECX = count as i32;
+    DELPHI_CALL_EDX = ti as i32;
+    DELPHI_CALL_ESP = (esp + 4) as i32;
+    kind
+}
+
 #[derive(Clone, Copy)]
 struct DelphiSiteEntry {
     ret: u32,
@@ -723,7 +1133,19 @@ unsafe fn delphi_pages_tracked(pages: &[u32]) -> bool {
 
 unsafe fn delphi_site_remember(ret: u32, target: u32, kind: i32, epoch: u32) {
     let mut pages = [target, target.wrapping_add(55), target, target];
-    if kind == DELPHI_FLOOR_KIND {
+    if kind >= RTL_INIT_RECORD_KIND {
+        let fin = match kind {
+            RTL_FIN_RECORD_KIND => target.wrapping_add(0x4c),
+            RTL_FIN_ARRAY_KIND => target,
+            _ => 0,
+        };
+        pages[1] = target.wrapping_add(0x130);
+        if fin != 0 {
+            pages[2] = rtl_call_target(fin + RTL_FIN_ARRAY_LSTRCLR_OFFSET - 1);
+            pages[3] = rtl_call_target(fin + RTL_FIN_ARRAY_DYNCLEAR_OFFSET - 1);
+        }
+    }
+    else if kind == DELPHI_FLOOR_KIND {
         pages[2] = target.wrapping_add(12).wrapping_add(wbuf_read_u32(target + 8));
         pages[3] = target.wrapping_add(30).wrapping_add(wbuf_read_u32(target + 26));
     }
@@ -808,7 +1230,7 @@ unsafe fn delphi_leaf_kind_phys(phys: u32) -> i32 {
 }
 
 pub(crate) unsafe fn delphi_call_site_candidate(call_target: i32) -> bool {
-    if !DELPHI_CALL_FUSION && !GM8_COLLISION_HLE {
+    if !DELPHI_CALL_FUSION && !GM8_COLLISION_HLE && !DELPHI_RTL_FUSION {
         return false;
     }
     let phys = match cpu::translate_address_read_no_side_effects(call_target) {
@@ -819,7 +1241,9 @@ pub(crate) unsafe fn delphi_call_site_candidate(call_target: i32) -> bool {
         return false;
     }
     let leaf = DELPHI_CALL_FUSION && delphi_leaf_kind_phys(phys) >= 0;
-    if !leaf && !(GM8_COLLISION_HLE && gm8_collision_match_phys(phys)) {
+    let phys_acc = WbufAccess { mem_size: *global_pointers::memory_size, paging: false, need_read: 0, need_write: 0 };
+    let rtl = DELPHI_RTL_FUSION && !leaf && delphi_rtl_kind(&phys_acc, phys) >= 0;
+    if !leaf && !rtl && !(GM8_COLLISION_HLE && gm8_collision_match_phys(phys)) {
         return false;
     }
     if !codegen_dry_run() {
@@ -1705,6 +2129,15 @@ unsafe fn gm8_collision(acc: &WbufAccess, esp: u32, target: u32) -> i32 {
 
 unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32, target: u32, known: i32) -> i32 {
     let verified = known >= 0;
+    if known >= RTL_INIT_RECORD_KIND {
+        return delphi_rtl_call(acc, esp, known);
+    }
+    if !verified && DELPHI_RTL_FUSION {
+        let rk = delphi_rtl_kind(acc, target);
+        if rk >= 0 {
+            return delphi_rtl_call(acc, esp, rk);
+        }
+    }
     if !verified && target & 0xFFF <= 0x1000 - 8 * GM8_COLLISION_WORDS.len() as u32
         && *memory::mem8.add(target as usize + 3) == 0x83
         && wbuf_ok(acc, target, 8 * GM8_COLLISION_WORDS.len() as u32, false)
@@ -1804,7 +2237,7 @@ unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32,
 
 #[no_mangle]
 pub unsafe fn jit_delphi_call_site(esp: u32, ebp: u32, ebx: u32) -> i32 {
-    if !DELPHI_CALL_FUSION && !GM8_COLLISION_HLE {
+    if !DELPHI_CALL_FUSION && !GM8_COLLISION_HLE && !DELPHI_RTL_FUSION {
         return -1;
     }
     let r = delphi_call_site_entry(esp, ebp, ebx);
@@ -1843,7 +2276,7 @@ unsafe fn delphi_call_site_entry(esp: u32, ebp: u32, ebx: u32) -> i32 {
     let target = ret.wrapping_add(wbuf_read_u32(site + 1));
     let epoch = DELPHI_CODE_EPOCH;
     let r = delphi_call_site_inner(&acc, esp, ebp, ebx, target, -1);
-    if DELPHI_SITE_CACHE_ON && (DELPHI_TRUNC_KIND..=DELPHI_FLOOR_KIND).contains(&r) {
+    if DELPHI_SITE_CACHE_ON && ((DELPHI_TRUNC_KIND..=DELPHI_FLOOR_KIND).contains(&r) || (RTL_INIT_RECORD_KIND..=RTL_FIN_ARRAY_KIND).contains(&r)) {
         delphi_site_remember(ret, target, r, epoch);
     }
     r
@@ -10517,6 +10950,9 @@ fn jit_codegen_fingerprint() -> u64 {
         }
         if GM8_COLLISION_HLE {
             add(0x7A11_0043);
+        }
+        if DELPHI_RTL_FUSION {
+            add(0x7A11_0044);
         }
         if JIT_SMC_EXIT {
             add(0x7A11_0012);
