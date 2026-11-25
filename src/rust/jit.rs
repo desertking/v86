@@ -687,6 +687,26 @@ const RTL_INIT_RECORD_KIND: i32 = 4;
 const RTL_INIT_ARRAY_KIND: i32 = 5;
 const RTL_FIN_RECORD_KIND: i32 = 6;
 const RTL_FIN_ARRAY_KIND: i32 = 7;
+const RTL_DYN_SETLEN_KIND: i32 = 8;
+const RTL_DYN_SETLEN: [u8; 11] = [0x54, 0x83, 0x04, 0x24, 0x04, 0xe8, 0x6a, 0xfe, 0xff, 0xff, 0xc3];
+const RTL_DYN_SETLEN_INNER_DELTA: u32 = 0x194;
+const RTL_DYN_SETLEN_INNER: [u8; 138] = [
+    0xe8, 0x9b, 0x01, 0x00, 0x00, 0xc3, 0x8b, 0xc0, 0x55, 0x8b, 0xec, 0x83, 0xc4, 0xe0, 0x53, 0x56, 0x57, 0x89, 0x4d, 0xf8,
+    0x8b, 0xf2, 0x89, 0x45, 0xfc, 0x8b, 0x5d, 0xfc, 0x8b, 0x1b, 0x8b, 0x45, 0x08, 0x8b, 0x38, 0x85, 0xff, 0x7f, 0x1a, 0x85,
+    0xff, 0x7d, 0x07, 0xb0, 0x04, 0xe8, 0x2a, 0xc1, 0xff, 0xff, 0x8b, 0x45, 0xfc, 0x8b, 0xd6, 0xe8, 0xc4, 0xff, 0xff, 0xff,
+    0xe9, 0x49, 0x01, 0x00, 0x00, 0x33, 0xc0, 0x89, 0x45, 0xf0, 0x85, 0xdb, 0x74, 0x0b, 0x83, 0xeb, 0x04, 0x8b, 0x03, 0x89,
+    0x45, 0xf0, 0x83, 0xeb, 0x04, 0x0f, 0xb6, 0x46, 0x01, 0x01, 0xc6, 0x8b, 0xc6, 0x8b, 0x50, 0x02, 0x89, 0x55, 0xe8, 0x8b,
+    0x50, 0x06, 0x85, 0xd2, 0x74, 0x04, 0x8b, 0x32, 0xeb, 0x02, 0x33, 0xf6, 0x8b, 0xc7, 0xf7, 0x6d, 0xe8, 0x89, 0x45, 0xe4,
+    0x8b, 0x45, 0xe4, 0x99, 0xf7, 0xff, 0x3b, 0x45, 0xe8, 0x74, 0x07, 0xb0, 0x04, 0xe8, 0xd2, 0xc0, 0xff, 0xff,
+];
+const RTL_DYN_SETLEN_INNER_WILD: [(usize, usize); 2] = [(46, 50), (134, 138)];
+
+unsafe fn rtl_dyn_setlen_ok(acc: &WbufAccess, target: u32) -> bool {
+    let inner = target.wrapping_sub(RTL_DYN_SETLEN_INNER_DELTA);
+    rtl_bytes_match(acc, target, &RTL_DYN_SETLEN, &[])
+        && rtl_bytes_match(acc, inner, &RTL_DYN_SETLEN_INNER, &RTL_DYN_SETLEN_INNER_WILD)
+        && rtl_bytes_match(acc, rtl_call_target(inner), &RTL_DYNCLEAR, &RTL_DYNCLEAR_WILD)
+}
 
 const RTL_INIT_RECORD: [u8; 47] = [
     0x31, 0xc9, 0x53, 0x8a, 0x4a, 0x01, 0x56, 0x57, 0x89, 0xc3, 0x8d, 0x74, 0x11, 0x0a, 0x8b, 0x7c, 0x11, 0x06, 0x8b, 0x16,
@@ -791,6 +811,9 @@ unsafe fn delphi_rtl_kind(acc: &WbufAccess, target: u32) -> i32 {
             else {
                 -1
             }
+        },
+        0x8354 => {
+            if rtl_dyn_setlen_ok(acc, target) { RTL_DYN_SETLEN_KIND } else { -1 }
         },
         0xf983 => {
             if rtl_fin_array_ok(acc, target) && rtl_bytes_match(acc, target.wrapping_sub(0x4c), &RTL_FIN_RECORD, &[]) {
@@ -1047,6 +1070,38 @@ unsafe fn rtl_fin_apply(plan: &RtlRelease) {
     }
 }
 
+unsafe fn rtl_dyn_setlen(acc: &WbufAccess, esp: u32, var: u32, ti: u32, dims: u32) -> bool {
+    if dims != 1 || !wbuf_ok(acc, esp + 4, 4, false) || !wbuf_ok(acc, var, 4, true) || !wbuf_ok(acc, ti, 2, false) {
+        return false;
+    }
+    let len = wbuf_read_u32(esp + 4) as i32;
+    let a = wbuf_read_u32(var);
+    if len < 0 {
+        return false;
+    }
+    if a == 0 {
+        return len == 0;
+    }
+    let hdr = match a.checked_sub(8) {
+        Some(h) => h,
+        None => return false,
+    };
+    if !wbuf_ok(acc, hdr, 8, true) {
+        return false;
+    }
+    let rc = wbuf_read_u32(hdr) as i32;
+    let old = wbuf_read_u32(hdr + 4) as i32;
+    if len == 0 {
+        if rc <= 1 {
+            return false;
+        }
+        wbuf_write_u32(var, 0);
+        wbuf_write_u32(hdr, (rc - 1) as u32);
+        return true;
+    }
+    rc == 1 && old == len
+}
+
 unsafe fn delphi_rtl_call(acc: &WbufAccess, esp: u32, kind: i32) -> i32 {
     let p = DELPHI_IN_EAX as u32;
     let ti = DELPHI_IN_EDX as u32;
@@ -1054,6 +1109,7 @@ unsafe fn delphi_rtl_call(acc: &WbufAccess, esp: u32, kind: i32) -> i32 {
     let ok = match kind {
         RTL_INIT_RECORD_KIND => rtl_init_record(acc, p, ti, 0, &mut RTL_MAX_SLOTS.clone()),
         RTL_INIT_ARRAY_KIND => rtl_init_array(acc, p, ti, count, 0, &mut RTL_MAX_SLOTS.clone()),
+        RTL_DYN_SETLEN_KIND => rtl_dyn_setlen(acc, esp, p, ti, count),
         RTL_FIN_RECORD_KIND | RTL_FIN_ARRAY_KIND => {
             let mut plan = RtlRelease { slots: Vec::new(), refs: Vec::new() };
             let planned = if kind == RTL_FIN_RECORD_KIND {
@@ -1139,7 +1195,7 @@ unsafe fn delphi_site_remember(ret: u32, target: u32, kind: i32, epoch: u32) {
             RTL_FIN_ARRAY_KIND => target,
             _ => 0,
         };
-        pages[1] = target.wrapping_add(0x130);
+        pages[1] = if kind == RTL_DYN_SETLEN_KIND { target.wrapping_sub(RTL_DYN_SETLEN_INNER_DELTA) } else { target.wrapping_add(0x130) };
         if fin != 0 {
             pages[2] = rtl_call_target(fin + RTL_FIN_ARRAY_LSTRCLR_OFFSET - 1);
             pages[3] = rtl_call_target(fin + RTL_FIN_ARRAY_DYNCLEAR_OFFSET - 1);
@@ -2276,7 +2332,7 @@ unsafe fn delphi_call_site_entry(esp: u32, ebp: u32, ebx: u32) -> i32 {
     let target = ret.wrapping_add(wbuf_read_u32(site + 1));
     let epoch = DELPHI_CODE_EPOCH;
     let r = delphi_call_site_inner(&acc, esp, ebp, ebx, target, -1);
-    if DELPHI_SITE_CACHE_ON && ((DELPHI_TRUNC_KIND..=DELPHI_FLOOR_KIND).contains(&r) || (RTL_INIT_RECORD_KIND..=RTL_FIN_ARRAY_KIND).contains(&r)) {
+    if DELPHI_SITE_CACHE_ON && ((DELPHI_TRUNC_KIND..=DELPHI_FLOOR_KIND).contains(&r) || (RTL_INIT_RECORD_KIND..=RTL_DYN_SETLEN_KIND).contains(&r)) {
         delphi_site_remember(ret, target, r, epoch);
     }
     r
