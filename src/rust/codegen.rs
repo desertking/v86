@@ -6199,6 +6199,26 @@ fn gen_ftol_call_site_condition(ctx: &mut JitContext, negated: bool) {
     ctx.builder.free_local(result);
 }
 
+pub fn gen_gm8_model_run(ctx: &mut JitContext) {
+    gen_get_reg32(ctx, regs::EBP);
+    gen_get_reg32(ctx, regs::EDI);
+    gen_get_reg32(ctx, regs::ESI);
+    ctx.builder.call_fn3_ret("jit_gm8_model_run");
+    gen_read_tlb_cache_invalidate(ctx);
+    gen_x87_local_cache_invalidate_all_runtime(ctx);
+    ctx.builder.x87_top_ready = false;
+    let k = ctx.builder.set_new_local();
+    gen_get_reg32(ctx, regs::EDI);
+    ctx.builder.get_local(&k);
+    ctx.builder.add_i32();
+    gen_set_reg32(ctx, regs::EDI);
+    gen_get_reg32(ctx, regs::ESI);
+    ctx.builder.get_local(&k);
+    ctx.builder.sub_i32();
+    gen_set_reg32(ctx, regs::ESI);
+    ctx.builder.free_local(k);
+}
+
 fn gen_delphi_call_site_condition(ctx: &mut JitContext, negated: bool) {
     for (reg, slot) in [
         (regs::EAX, unsafe { std::ptr::addr_of!(crate::jit::DELPHI_IN_EAX) } as u32),
