@@ -6219,6 +6219,47 @@ pub fn gen_gm8_model_run(ctx: &mut JitContext) {
     ctx.builder.free_local(k);
 }
 
+pub fn gen_gm8_lookup_loop(ctx: &mut JitContext, kind: i32, head: u32) {
+    for (reg, slot) in [
+        (regs::EBX, unsafe { std::ptr::addr_of!(crate::jit::GM8_LOOP_EBX) } as u32),
+        (regs::ESI, unsafe { std::ptr::addr_of!(crate::jit::GM8_LOOP_ESI) } as u32),
+        (regs::EDI, unsafe { std::ptr::addr_of!(crate::jit::GM8_LOOP_EDI) } as u32),
+        (regs::EBP, unsafe { std::ptr::addr_of!(crate::jit::GM8_LOOP_EBP) } as u32),
+    ] {
+        ctx.builder.const_i32(slot as i32);
+        gen_get_reg32(ctx, reg);
+        ctx.builder.store_aligned_i32(0);
+    }
+    ctx.builder.const_i32(kind);
+    ctx.builder.const_i32(head as i32);
+    ctx.builder.call_fn2_ret("jit_gm8_lookup_loop");
+    gen_read_tlb_cache_invalidate(ctx);
+    let k = ctx.builder.set_new_local();
+    gen_get_reg32(ctx, regs::ESI);
+    ctx.builder.get_local(&k);
+    ctx.builder.sub_i32();
+    gen_set_reg32(ctx, regs::ESI);
+    if kind == 1 || kind == 4 {
+        gen_get_reg32(ctx, regs::EBX);
+        ctx.builder.get_local(&k);
+        ctx.builder.add_i32();
+        gen_set_reg32(ctx, regs::EBX);
+    }
+    if kind == 2 {
+        gen_get_reg32(ctx, regs::EDI);
+        ctx.builder.get_local(&k);
+        ctx.builder.add_i32();
+        gen_set_reg32(ctx, regs::EDI);
+        gen_get_reg32(ctx, regs::EBX);
+        ctx.builder.get_local(&k);
+        ctx.builder.const_i32(0x50);
+        ctx.builder.mul_i32();
+        ctx.builder.add_i32();
+        gen_set_reg32(ctx, regs::EBX);
+    }
+    ctx.builder.free_local(k);
+}
+
 fn gen_delphi_call_site_condition(ctx: &mut JitContext, negated: bool) {
     for (reg, slot) in [
         (regs::EAX, unsafe { std::ptr::addr_of!(crate::jit::DELPHI_IN_EAX) } as u32),

@@ -1576,6 +1576,139 @@ pub unsafe fn jit_gm8_model_run(ebp: u32, edi: u32, esi: u32) -> i32 {
     k as i32
 }
 
+static mut GM8_LOOKUP_LOOPS: bool = false;
+static mut GM8_LOOKUP_LOOP_SKIPPED: u32 = 0;
+#[no_mangle]
+pub fn set_jit_gm8_lookup_loops(on: u32) { unsafe { GM8_LOOKUP_LOOPS = on != 0 } }
+#[no_mangle]
+pub unsafe fn jit_gm8_lookup_loop_skipped() -> u32 { GM8_LOOKUP_LOOP_SKIPPED }
+#[no_mangle]
+pub static mut GM8_LOOP_EBX: i32 = 0;
+#[no_mangle]
+pub static mut GM8_LOOP_ESI: i32 = 0;
+#[no_mangle]
+pub static mut GM8_LOOP_EDI: i32 = 0;
+#[no_mangle]
+pub static mut GM8_LOOP_EBP: i32 = 0;
+
+const GM8_LOOP_SHORT_TABLE: [u8; 45] = [0x8d, 0x45, 0xf4, 0x8b, 0xd3, 0x03, 0xd2, 0x8d, 0x14, 0x92, 0x8b, 0x0d, 0x48, 0xf1, 0x58, 0x00, 0x8d, 0x14, 0xd1, 0xe8, 0x45, 0xc6, 0xed, 0xff, 0x8b, 0x45, 0xf4, 0x8b, 0x55, 0xfc, 0xe8, 0xe6, 0xc7, 0xed, 0xff, 0x75, 0x04, 0x89, 0x1f, 0xeb, 0x08, 0x43, 0x4e, 0x75, 0xd3];
+const GM8_LOOP_SHORT_TABLE_WILD: [(usize, usize); 2] = [(20, 24), (31, 35)];
+const GM8_LOOP_SHORT_STRIDE: [u8; 35] = [0x8d, 0x45, 0xf4, 0x8b, 0xd3, 0xe8, 0x59, 0xfe, 0xed, 0xff, 0x8b, 0x45, 0xf4, 0x8b, 0x55, 0xfc, 0xe8, 0xfa, 0xff, 0xed, 0xff, 0x75, 0x05, 0x89, 0x7d, 0xf8, 0xeb, 0x07, 0x47, 0x83, 0xc3, 0x50, 0x4e, 0x75, 0xdd];
+const GM8_LOOP_SHORT_STRIDE_WILD: [(usize, usize); 2] = [(6, 10), (17, 21)];
+const GM8_LOOP_ANSI_REVERSE: [u8; 51] = [0xa1, 0xac, 0x8d, 0x6c, 0x00, 0x8b, 0x04, 0xb0, 0x8b, 0x55, 0xfc, 0xe8, 0xc4, 0x90, 0xee, 0xff, 0x75, 0x1b, 0x8b, 0xc7, 0x8d, 0x14, 0x76, 0x8b, 0x0d, 0xb0, 0x8d, 0x6c, 0x00, 0x8d, 0x14, 0xd1, 0x8b, 0x0d, 0xf0, 0x36, 0x54, 0x00, 0xe8, 0xb1, 0x9a, 0xee, 0xff, 0xeb, 0x08, 0x4e, 0x83, 0xfe, 0xff, 0x75, 0xcd];
+const GM8_LOOP_ANSI_REVERSE_WILD: [(usize, usize); 2] = [(12, 16), (38, 42)];
+const GM8_LOOP_ANSI_ARRAY: [u8; 27] = [0x8b, 0x07, 0x8b, 0x04, 0x98, 0x8b, 0x55, 0xfc, 0xe8, 0x48, 0xfa, 0xed, 0xff, 0x75, 0x08, 0x81, 0xc3, 0xa0, 0x86, 0x01, 0x00, 0xeb, 0x58, 0x43, 0x4e, 0x75, 0xe5];
+const GM8_LOOP_ANSI_ARRAY_WILD: [(usize, usize); 1] = [(9, 13)];
+const GM8_LSTR_FROM_SHORT: [u8; 5] = [0x31, 0xc9, 0x8a, 0x0a, 0x42];
+
+pub(crate) unsafe fn gm8_lookup_loop_kind(phys: u32) -> i32 {
+    if !GM8_LOOKUP_LOOPS {
+        return 0;
+    }
+    let acc = WbufAccess { mem_size: *global_pointers::memory_size, paging: false, need_read: 0, need_write: 0 };
+    let cmp_ok = |call: u32| rtl_bytes_match(&acc, rtl_call_target(call), &GM8_LSTRCMP, &[]);
+    let short_ok = |call: u32| rtl_bytes_match(&acc, rtl_call_target(call), &GM8_LSTR_FROM_SHORT, &[]);
+    if rtl_bytes_match(&acc, phys, &GM8_LOOP_SHORT_TABLE, &GM8_LOOP_SHORT_TABLE_WILD) && short_ok(phys + 19) && cmp_ok(phys + 30) {
+        return 1;
+    }
+    if rtl_bytes_match(&acc, phys, &GM8_LOOP_SHORT_STRIDE, &GM8_LOOP_SHORT_STRIDE_WILD) && short_ok(phys + 5) && cmp_ok(phys + 16) {
+        return 2;
+    }
+    if rtl_bytes_match(&acc, phys, &GM8_LOOP_ANSI_REVERSE, &GM8_LOOP_ANSI_REVERSE_WILD) && cmp_ok(phys + 11) {
+        return 3;
+    }
+    if rtl_bytes_match(&acc, phys, &GM8_LOOP_ANSI_ARRAY, &GM8_LOOP_ANSI_ARRAY_WILD) && cmp_ok(phys + 8) {
+        return 4;
+    }
+    0
+}
+
+unsafe fn gm8_short_equal(acc: &WbufAccess, short: u32, s: u32) -> Option<bool> {
+    if !wbuf_ok(acc, short, 1, false) {
+        return None;
+    }
+    let n = *memory::mem8.add(short as usize) as u32;
+    if n == 0 || s == 0 {
+        return Some(n == 0 && s == 0);
+    }
+    if !wbuf_ok(acc, s - 4, 4, false) || !wbuf_ok(acc, short + 1, n, false) {
+        return None;
+    }
+    if wbuf_read_u32(s - 4) != n {
+        return Some(false);
+    }
+    if !wbuf_ok(acc, s, n, false) {
+        return None;
+    }
+    let a = std::slice::from_raw_parts(memory::mem8.add(short as usize + 1), n as usize);
+    let b = std::slice::from_raw_parts(memory::mem8.add(s as usize), n as usize);
+    Some(a == b)
+}
+
+#[no_mangle]
+pub unsafe fn jit_gm8_lookup_loop(kind: i32, head: u32) -> i32 {
+    if !GM8_LOOKUP_LOOPS {
+        return 0;
+    }
+    let acc = wbuf_access();
+    let ebp = GM8_LOOP_EBP as u32;
+    if !wbuf_ok(&acc, ebp.wrapping_sub(4), 4, false) || !wbuf_ok(&acc, head, 64, false) {
+        return 0;
+    }
+    let s = wbuf_read_u32(ebp - 4);
+    let ebx = GM8_LOOP_EBX as u32;
+    let esi = GM8_LOOP_ESI;
+    let mut k: i32 = 0;
+    match kind {
+        1 | 2 | 4 => {
+            let base = match kind {
+                1 => {
+                    let at = wbuf_read_u32(head + 12);
+                    if !wbuf_ok(&acc, at, 4, false) { return 0; }
+                    wbuf_read_u32(at)
+                },
+                4 => {
+                    let edi = GM8_LOOP_EDI as u32;
+                    if !wbuf_ok(&acc, edi, 4, false) { return 0; }
+                    wbuf_read_u32(edi)
+                },
+                _ => 0,
+            };
+            while esi - k > 1 {
+                let i = ebx.wrapping_add(k as u32);
+                let eq = match kind {
+                    1 => gm8_short_equal(&acc, base.wrapping_add(i.wrapping_mul(80)), s),
+                    2 => gm8_short_equal(&acc, ebx.wrapping_add((k as u32).wrapping_mul(0x50)), s),
+                    _ => {
+                        let at = base.wrapping_add(i.wrapping_mul(4));
+                        if !wbuf_ok(&acc, at, 4, false) { None } else { gm8_lstr_equal(&acc, wbuf_read_u32(at), s) }
+                    },
+                };
+                match eq {
+                    Some(false) => k += 1,
+                    _ => break,
+                }
+            }
+        },
+        3 => {
+            let at = wbuf_read_u32(head + 1);
+            if !wbuf_ok(&acc, at, 4, false) { return 0; }
+            let base = wbuf_read_u32(at);
+            while esi - k > 0 {
+                let e = base.wrapping_add(((esi - k) as u32).wrapping_mul(4));
+                if !wbuf_ok(&acc, e, 4, false) { break; }
+                match gm8_lstr_equal(&acc, wbuf_read_u32(e), s) {
+                    Some(false) => k += 1,
+                    _ => break,
+                }
+            }
+        },
+        _ => {},
+    }
+    GM8_LOOKUP_LOOP_SKIPPED = GM8_LOOKUP_LOOP_SKIPPED.wrapping_add(k as u32);
+    k
+}
+
 static mut GM8_NAME_LOOKUP: bool = false;
 static mut GM8_NAME_LOOKUP_HITS: u32 = 0;
 #[no_mangle]
@@ -10505,6 +10638,10 @@ fn jit_generate_basic_block(
     if unsafe { gm8_model_loop_head(start_addr) } {
         codegen::gen_gm8_model_run(ctx);
     }
+    let lookup_kind = unsafe { gm8_lookup_loop_kind(start_addr) };
+    if lookup_kind != 0 {
+        codegen::gen_gm8_lookup_loop(ctx, lookup_kind, start_addr);
+    }
 
     if block_is_straddle(block) {
         codegen::gen_straddle_check(ctx, start_addr);
@@ -11715,6 +11852,9 @@ fn jit_codegen_fingerprint() -> u64 {
         }
         if DELPHI_MOVE_FUSION {
             add(0x7A11_0048);
+        }
+        if GM8_LOOKUP_LOOPS {
+            add(0x7A11_0049);
         }
         if JIT_SMC_EXIT {
             add(0x7A11_0012);
