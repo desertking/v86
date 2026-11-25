@@ -1576,6 +1576,137 @@ pub unsafe fn jit_gm8_model_run(ebp: u32, edi: u32, esi: u32) -> i32 {
     k as i32
 }
 
+static mut GM8_NAME_LOOKUP: bool = false;
+static mut GM8_NAME_LOOKUP_HITS: u32 = 0;
+#[no_mangle]
+pub fn set_jit_gm8_name_lookup(on: u32) { unsafe { GM8_NAME_LOOKUP = on != 0 } }
+#[no_mangle]
+pub unsafe fn jit_gm8_name_lookup_hits() -> u32 { GM8_NAME_LOOKUP_HITS }
+
+const GM8_FIND_KIND: i32 = 24;
+const GM8_FIND_COUNT: u32 = 0x58d4c8;
+const GM8_FIND_FLAGS: u32 = 0x58d4c0;
+const GM8_FIND_NAMES: u32 = 0x58d4c4;
+const GM8_FIND: [u8; 123] = [
+    0x55, 0x8b, 0xec, 0x51, 0x53, 0x56, 0x57, 0x89, 0x45, 0xfc, 0x8b, 0x45, 0xfc, 0xe8, 0xa2, 0x60, 0xf5, 0xff, 0x33, 0xc0,
+    0x55, 0x68, 0xa0, 0xfd, 0x4a, 0x00, 0x64, 0xff, 0x30, 0x64, 0x89, 0x20, 0x83, 0xcf, 0xff, 0x8b, 0x35, 0xc8, 0xd4, 0x58,
+    0x00, 0x4e, 0x85, 0xf6, 0x7c, 0x28, 0x46, 0x33, 0xdb, 0xa1, 0xc0, 0xd4, 0x58, 0x00, 0x83, 0x3c, 0x98, 0x00, 0x74, 0x16,
+    0xa1, 0xc4, 0xd4, 0x58, 0x00, 0x8b, 0x04, 0x98, 0x8b, 0x55, 0xfc, 0xe8, 0xc4, 0x5f, 0xf5, 0xff, 0x75, 0x04, 0x8b, 0xfb,
+    0xeb, 0x04, 0x43, 0x4e, 0x75, 0xdb, 0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10, 0x68, 0xa7, 0xfd, 0x4a, 0x00, 0x8d,
+    0x45, 0xfc, 0xe8, 0x95, 0x5b, 0xf5, 0xff, 0xc3, 0xe9, 0x1f, 0x54, 0xf5, 0xff, 0xeb, 0xf0, 0x8b, 0xc7, 0x5f, 0x5e, 0x5b,
+    0x59, 0x5d, 0xc3,
+];
+const GM8_LSTRCMP: [u8; 162] = [
+    0x53, 0x56, 0x57, 0x89, 0xc6, 0x89, 0xd7, 0x39, 0xd0, 0x0f, 0x84, 0x8f, 0x00, 0x00, 0x00, 0x85, 0xf6, 0x74, 0x68, 0x85,
+    0xff, 0x74, 0x6b, 0x8b, 0x46, 0xfc, 0x8b, 0x57, 0xfc, 0x29, 0xd0, 0x77, 0x02, 0x01, 0xc2, 0x52, 0xc1, 0xea, 0x02, 0x74,
+    0x26, 0x8b, 0x0e, 0x8b, 0x1f, 0x39, 0xd9, 0x75, 0x58, 0x4a, 0x74, 0x15, 0x8b, 0x4e, 0x04, 0x8b, 0x5f, 0x04, 0x39, 0xd9,
+    0x75, 0x4b, 0x83, 0xc6, 0x08, 0x83, 0xc7, 0x08, 0x4a, 0x75, 0xe2, 0xeb, 0x06, 0x83, 0xc6, 0x04, 0x83, 0xc7, 0x04, 0x5a,
+    0x83, 0xe2, 0x03, 0x74, 0x22, 0x8b, 0x0e, 0x8b, 0x1f, 0x38, 0xd9, 0x75, 0x41, 0x4a, 0x74, 0x17, 0x38, 0xfd, 0x75, 0x3a,
+    0x4a, 0x74, 0x10, 0x81, 0xe3, 0x00, 0x00, 0xff, 0x00, 0x81, 0xe1, 0x00, 0x00, 0xff, 0x00, 0x39, 0xd9, 0x75, 0x27, 0x01,
+    0xc0, 0xeb, 0x23, 0x8b, 0x57, 0xfc, 0x29, 0xd0, 0xeb, 0x1c, 0x8b, 0x46, 0xfc, 0x29, 0xd0, 0xeb, 0x15, 0x5a, 0x38, 0xd9,
+    0x75, 0x10, 0x38, 0xfd, 0x75, 0x0c, 0xc1, 0xe9, 0x10, 0xc1, 0xeb, 0x10, 0x38, 0xd9, 0x75, 0x02, 0x38, 0xfd, 0x5f, 0x5e,
+    0x5b, 0xc3,
+];
+const GM8_LSTRADDREF: [u8; 15] = [
+    0x85, 0xc0, 0x74, 0x0a, 0x8b, 0x50, 0xf8, 0x42, 0x7e, 0x04, 0xf0, 0xff, 0x40, 0xf8, 0xc3,
+];
+
+unsafe fn gm8_find_kind(acc: &WbufAccess, target: u32) -> i32 {
+    if !GM8_NAME_LOOKUP || !rtl_bytes_match(acc, target, &GM8_FIND, &[]) {
+        return -1;
+    }
+    let addref = rtl_call_target(target + 0x0d);
+    let cmp = rtl_call_target(target + 0x47);
+    let clr = rtl_call_target(target + 0x66);
+    if rtl_bytes_match(acc, addref, &GM8_LSTRADDREF, &[]) && rtl_bytes_match(acc, cmp, &GM8_LSTRCMP, &[])
+        && rtl_bytes_match(acc, clr, &RTL_LSTRCLR, &RTL_LSTRCLR_WILD)
+    {
+        GM8_FIND_KIND
+    }
+    else {
+        -1
+    }
+}
+
+unsafe fn gm8_lstr_equal(acc: &WbufAccess, a: u32, b: u32) -> Option<bool> {
+    if a == b {
+        return Some(true);
+    }
+    if a == 0 || b == 0 {
+        return Some(false);
+    }
+    if !wbuf_ok(acc, a - 4, 4, false) || !wbuf_ok(acc, b - 4, 4, false) {
+        return None;
+    }
+    let la = wbuf_read_u32(a - 4);
+    let lb = wbuf_read_u32(b - 4);
+    if la != lb {
+        return Some(false);
+    }
+    if la > 1 << 20 || !wbuf_ok(acc, a, la, false) || !wbuf_ok(acc, b, la, false) {
+        return None;
+    }
+    let sa = std::slice::from_raw_parts(memory::mem8.add(a as usize), la as usize);
+    let sb = std::slice::from_raw_parts(memory::mem8.add(b as usize), la as usize);
+    Some(sa == sb)
+}
+
+unsafe fn gm8_find_call(acc: &WbufAccess, esp: u32) -> i32 {
+    let s = DELPHI_IN_EAX as u32;
+    if !wbuf_ok(acc, GM8_FIND_COUNT, 4, false) || !wbuf_ok(acc, GM8_FIND_FLAGS, 8, false) {
+        return delphi_miss(7);
+    }
+    let rc = if s != 0 {
+        if !wbuf_ok(acc, s - 8, 8, false) {
+            return delphi_miss(7);
+        }
+        wbuf_read_u32(s - 8) as i32
+    } else {
+        0
+    };
+    if s != 0 && rc == 0 {
+        return delphi_miss(7);
+    }
+    let count = wbuf_read_u32(GM8_FIND_COUNT) as i32;
+    let flags = wbuf_read_u32(GM8_FIND_FLAGS);
+    let names = wbuf_read_u32(GM8_FIND_NAMES);
+    let mut idx: i32 = -1;
+    if count > 0 {
+        let n = count as u32;
+        if !wbuf_ok(acc, flags, n.wrapping_mul(4), false) || !wbuf_ok(acc, names, n.wrapping_mul(4), false) {
+            return delphi_miss(7);
+        }
+        for i in 0..n {
+            if wbuf_read_u32(flags + 4 * i) == 0 {
+                continue;
+            }
+            match gm8_lstr_equal(acc, wbuf_read_u32(names + 4 * i), s) {
+                Some(true) => {
+                    idx = i as i32;
+                    break;
+                },
+                Some(false) => {},
+                None => return delphi_miss(7),
+            }
+        }
+    }
+    *global_pointers::flags &= !1;
+    *global_pointers::flags_changed &= !1;
+    if s == 0 {
+        crate::cpu::arith::and32(0, 0);
+    }
+    else {
+        let now = if rc >= 0 { rc + 1 } else { rc };
+        crate::cpu::arith::dec32(now);
+    }
+    GM8_NAME_LOOKUP_HITS = GM8_NAME_LOOKUP_HITS.wrapping_add(1);
+    DELPHI_CALL_EAX = idx;
+    DELPHI_CALL_ECX = 0;
+    DELPHI_CALL_EDX = s as i32;
+    DELPHI_CALL_ESP = (esp + 4) as i32;
+    GM8_FIND_KIND
+}
+
 #[derive(Clone, Copy)]
 struct DelphiSiteEntry {
     ret: u32,
@@ -1632,7 +1763,12 @@ unsafe fn delphi_pages_tracked(pages: &[u32]) -> bool {
 
 unsafe fn delphi_site_remember(ret: u32, target: u32, kind: i32, epoch: u32) {
     let mut pages = [target, target.wrapping_add(55), target, target];
-    if kind >= GM8_VERTEX_KIND {
+    if kind == GM8_FIND_KIND {
+        pages[1] = rtl_call_target(target + 0x47);
+        pages[2] = rtl_call_target(target + 0x0d);
+        pages[3] = rtl_call_target(target + 0x66);
+    }
+    else if kind >= GM8_VERTEX_KIND {
         pages[1] = target.wrapping_add(0xc4);
         pages[2] = target.wrapping_sub(0x5000);
         pages[3] = target.wrapping_sub(0x3000);
@@ -1734,7 +1870,7 @@ unsafe fn delphi_leaf_kind_phys(phys: u32) -> i32 {
 }
 
 pub(crate) unsafe fn delphi_call_site_candidate(call_target: i32) -> bool {
-    if !DELPHI_CALL_FUSION && !GM8_COLLISION_HLE && !DELPHI_RTL_FUSION && !GM8_VERTEX_HLE {
+    if !DELPHI_CALL_FUSION && !GM8_COLLISION_HLE && !DELPHI_RTL_FUSION && !GM8_VERTEX_HLE && !GM8_NAME_LOOKUP {
         return false;
     }
     let phys = match cpu::translate_address_read_no_side_effects(call_target) {
@@ -1748,7 +1884,8 @@ pub(crate) unsafe fn delphi_call_site_candidate(call_target: i32) -> bool {
     let phys_acc = WbufAccess { mem_size: *global_pointers::memory_size, paging: false, need_read: 0, need_write: 0 };
     let rtl = DELPHI_RTL_FUSION && !leaf && delphi_rtl_kind(&phys_acc, phys) >= 0;
     let vertex = GM8_VERTEX_HLE && !leaf && !rtl && gm8_vertex_kind(&phys_acc, phys) >= 0;
-    if !leaf && !rtl && !vertex && !(GM8_COLLISION_HLE && gm8_collision_match_phys(phys)) {
+    let find = GM8_NAME_LOOKUP && gm8_find_kind(&phys_acc, phys) >= 0;
+    if !leaf && !rtl && !vertex && !find && !(GM8_COLLISION_HLE && gm8_collision_match_phys(phys)) {
         return false;
     }
     if !codegen_dry_run() {
@@ -2634,8 +2771,14 @@ unsafe fn gm8_collision(acc: &WbufAccess, esp: u32, target: u32) -> i32 {
 
 unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32, target: u32, known: i32) -> i32 {
     let verified = known >= 0;
+    if known == GM8_FIND_KIND {
+        return gm8_find_call(acc, esp);
+    }
     if known >= GM8_VERTEX_KIND {
         return gm8_vertex_call(acc, esp, known);
+    }
+    if !verified && GM8_NAME_LOOKUP && gm8_find_kind(acc, target) == GM8_FIND_KIND {
+        return gm8_find_call(acc, esp);
     }
     if known >= RTL_INIT_RECORD_KIND {
         return delphi_rtl_call(acc, esp, known);
@@ -2751,7 +2894,7 @@ unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32,
 
 #[no_mangle]
 pub unsafe fn jit_delphi_call_site(esp: u32, ebp: u32, ebx: u32) -> i32 {
-    if !DELPHI_CALL_FUSION && !GM8_COLLISION_HLE && !DELPHI_RTL_FUSION && !GM8_VERTEX_HLE {
+    if !DELPHI_CALL_FUSION && !GM8_COLLISION_HLE && !DELPHI_RTL_FUSION && !GM8_VERTEX_HLE && !GM8_NAME_LOOKUP {
         return -1;
     }
     let r = delphi_call_site_entry(esp, ebp, ebx);
@@ -2814,7 +2957,7 @@ unsafe fn delphi_call_site_entry(esp: u32, ebp: u32, ebx: u32) -> i32 {
     if DELPHI_SITE_CACHE_ON && r < 0 && DELPHI_RTL_LAST_FAIL_KIND >= RTL_INIT_RECORD_KIND {
         delphi_site_remember(ret, target, DELPHI_RTL_LAST_FAIL_KIND, epoch);
     }
-    if DELPHI_SITE_CACHE_ON && ((DELPHI_TRUNC_KIND..=DELPHI_FLOOR_KIND).contains(&r) || ((RTL_INIT_RECORD_KIND..=RTL_DYN_SETLEN_KIND).contains(&r) || (GM8_VERTEX_KIND..GM8_VERTEX_KIND + 8).contains(&r))) {
+    if DELPHI_SITE_CACHE_ON && ((DELPHI_TRUNC_KIND..=DELPHI_FLOOR_KIND).contains(&r) || ((RTL_INIT_RECORD_KIND..=RTL_DYN_SETLEN_KIND).contains(&r) || (GM8_VERTEX_KIND..GM8_VERTEX_KIND + 8).contains(&r) || r == GM8_FIND_KIND)) {
         delphi_site_remember(ret, target, r, epoch);
     }
     r
@@ -11501,6 +11644,9 @@ fn jit_codegen_fingerprint() -> u64 {
         }
         if GM8_MODEL_RUN {
             add(0x7A11_0046);
+        }
+        if GM8_NAME_LOOKUP {
+            add(0x7A11_0047);
         }
         if JIT_SMC_EXIT {
             add(0x7A11_0012);
