@@ -2147,7 +2147,8 @@ pub fn x87_m80_inline_mutated() -> bool { unsafe { JIT_X87_M80_INLINE == 2 } }
 // page, so every module containing the page is still freed by a write to it. Only WHICH pages
 // a module covers changes -- the multi-page machinery (page-switch checks, per-page entry
 // lists, page-granular invalidation) is the stock one. Code-shaping; default off emits
-// byte-identical modules.
+// byte-identical modules. With block chaining, sample cross-page direct CALLs by
+// occasionally exiting their chain at the CALL's already-committed target EIP.
 static mut JIT_HOT_EDGE_REGIONS: bool = false;
 
 // Guard groups (analysis::gg_plan, codegen GgCtx). A module is first compiled as a dry run that
@@ -2326,6 +2327,9 @@ pub fn set_jit_hot_edge_prompt_reform(on: u32) { unsafe { HOT_EDGE_PROMPT_REFORM
 pub fn get_jit_hot_edge_prompt_reform() -> u32 { unsafe { HOT_EDGE_PROMPT_REFORM as u32 } }
 // Sample one exit in 2^HOT_EDGE_SAMPLE_SHIFT: the per-exit cost is then one load and a branch.
 const HOT_EDGE_SAMPLE_SHIFT: u32 = 4;
+// A generated direct-call exit is already sampled. The high bit is outside the
+// range of physical page numbers plus one.
+const HOT_EDGE_PRESAMPLED: u32 = 1 << 31;
 // Halve every counter each 2^16 samples (~1M exits), so "hot" means a sustained rate.
 const HOT_EDGE_DECAY_MASK: u32 = 0xFFFF;
 const HOT_EDGE_SLOTS: usize = 1024;
@@ -2392,6 +2396,7 @@ pub fn jit_hot_edge_reset() {
     ctx.region_join_done.clear();
 }
 pub fn hot_edge_regions_enabled() -> bool { unsafe { JIT_HOT_EDGE_REGIONS } }
+fn hot_call_regions_enabled() -> bool { hot_edge_regions_enabled() && block_chaining_enabled() }
 fn hot_edge_exit_src_addr() -> u32 { std::ptr::addr_of!(HOT_EDGE_EXIT_SRC) as u32 }
 
 /// cycle_internal, right after a compiled module returned: `target` is the eip it left at.
@@ -2403,8 +2408,12 @@ pub fn hot_edge_note_exit(target: u32) {
     if src == 0 {
         return;
     }
+    unsafe { HOT_EDGE_EXIT_SRC = 0 };
+    if src & HOT_EDGE_PRESAMPLED != 0 {
+        hot_edge_sample(src & !HOT_EDGE_PRESAMPLED, target);
+        return;
+    }
     unsafe {
-        HOT_EDGE_EXIT_SRC = 0;
         HOT_EDGE_TICK = HOT_EDGE_TICK.wrapping_add(1);
         if HOT_EDGE_TICK & ((1 << HOT_EDGE_SAMPLE_SHIFT) - 1) != 0 {
             return;
@@ -7429,6 +7438,38 @@ fn gen_direct_chain_entry_accounting(ctx: &mut JitContext, table_index: &WasmLoc
     ctx.builder.free_local(tick);
 }
 
+// Leave the chain periodically so cycle_internal can safely reform the source
+// after all chained activations have returned. A chain hit never leaves a tag.
+fn gen_sample_cross_page_call(ctx: &mut JitContext, last_instruction_addr: u32) {
+    let tick_addr = std::ptr::addr_of!(HOT_EDGE_TICK) as u32;
+    ctx.builder.const_i32(tick_addr as i32);
+    ctx.builder.load_fixed_i32(tick_addr);
+    ctx.builder.const_i32(1);
+    ctx.builder.add_i32();
+    let tick = ctx.builder.tee_new_local();
+    ctx.builder.store_aligned_i32(0);
+
+    // Rotate the sample phase so alternating call sites can both be observed.
+    ctx.builder.get_local(&tick);
+    ctx.builder.get_local(&tick);
+    ctx.builder.const_i32(HOT_EDGE_SAMPLE_SHIFT as i32);
+    ctx.builder.shr_u_i32();
+    ctx.builder.xor_i32();
+    ctx.builder.const_i32((1 << HOT_EDGE_SAMPLE_SHIFT) - 1);
+    ctx.builder.and_i32();
+    ctx.builder.eqz_i32();
+    ctx.builder.free_local(tick);
+    ctx.builder.if_void();
+        let src = (Page::page_of(last_instruction_addr).to_u32() + 1) | HOT_EDGE_PRESAMPLED;
+        ctx.builder.const_i32(hot_edge_exit_src_addr() as i32);
+        ctx.builder.const_i32(src as i32);
+        ctx.builder.store_aligned_i32(0);
+        codegen::gen_dispatch_stat_increment(ctx.builder, stat::MODULE_EXIT_CHAINABLE);
+        codegen::gen_debug_track_jit_exit(ctx.builder, last_instruction_addr);
+        ctx.builder.br(ctx.exit_label);
+    ctx.builder.block_end();
+}
+
 // Statically-chainable direct-jump exit. With idx 4 disabled this is byte-for-byte the
 // stock module exit. With idx 4 enabled, commit architectural state and tail-call a live
 // compiled successor; any budget/lookup/validation miss falls through to the same exit.
@@ -8208,6 +8249,15 @@ fn jit_generate_module(
                                     ctx.builder.const_i32(cand_virt);
                                     ctx.builder.eq_i32();
                                     ctx.builder.if_void();
+                                    // A joined region can return to a different guest page.
+                                    // The EIP comparison alone cannot validate its mapping.
+                                    if hot_call_regions_enabled()
+                                        && Page::page_of(cand_phys) != Page::page_of(block.addr)
+                                    {
+                                        codegen::gen_page_switch_check(
+                                            ctx, cand_phys, block.last_instruction_addr,
+                                        );
+                                    }
                                     ctx.builder.const_i32(idx.into());
                                     ctx.builder.set_local(target_block);
                                     ctx.builder.br(main_loop_label);
@@ -8360,7 +8410,17 @@ fn jit_generate_module(
                         }
 
                         codegen::gen_profiler_stat_increment(ctx.builder, stat::DIRECT_EXIT);
-                        // Direct unconditional JMP whose target is outside this module —
+                        if hot_call_regions_enabled()
+                            && state_flags.is_32()
+                            && jump_offset_is_32
+                            && read_jit_u8(block.last_instruction_addr) == 0xE8
+                            && !(0..0x1000).contains(
+                                &page_offset_of_end(block.addr, block.end_addr).wrapping_add(jump_offset),
+                            )
+                        {
+                            gen_sample_cross_page_call(ctx, block.last_instruction_addr);
+                        }
+                        // Direct unconditional JMP or CALL whose target is outside this module —
                         // successor eip is a compile-time constant (jump_offset). Chainable.
                         gen_chain_or_exit_to_known_successor(
                             ctx,
@@ -10328,6 +10388,9 @@ fn jit_codegen_fingerprint() -> u64 {
         if JIT_HOT_EDGE_REGIONS {
             add(0x7A11_0002);
             add(HOT_EDGE_EXTRA_PAGES);
+        }
+        if hot_call_regions_enabled() {
+            add(0x7A11_0037);
         }
         if WBUF_CALL_SITES != 0 {
             add(0x7A11_0004);
