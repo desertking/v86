@@ -7042,8 +7042,6 @@ pub fn gen_x87_run(ctx: &mut JitContext, run: &[X87RunInsn]) {
             X87RunOp::Fistp32 => {
                 let v = value(ctx, &sim, &mut vals, &mut owned, &top, 0);
                 sim.read(0);
-                // Same rounded/indefinite result as the standalone relaxed path.
-                // A run has already guarded all RAM writes and stack inputs.
                 ctx.builder.get_local(hosts[k].as_ref().unwrap());
                 gen_fpu_round_f64_bits_to_i32(ctx, &v, false);
                 ctx.builder.store_unaligned_i32(0);
