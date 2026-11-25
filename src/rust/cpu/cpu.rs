@@ -2496,6 +2496,7 @@ pub unsafe fn do_page_walk(
 
 #[no_mangle]
 pub unsafe fn full_clear_tlb() {
+    crate::jit::delphi_code_changed();
     profiler::stat_increment(stat::FULL_CLEAR_TLB);
     // The EAGL read cursor is a one-entry TLB over the same translations.
     crate::cpu::hypercall_eagl::eagl_read_cursor_invalidate();
@@ -2519,6 +2520,7 @@ pub unsafe fn full_clear_tlb() {
 
 #[no_mangle]
 pub unsafe fn clear_tlb() {
+    crate::jit::delphi_code_changed();
     profiler::stat_increment(stat::CLEAR_TLB);
     // Global entries survive here, the EAGL cursor does not distinguish them — drop it.
     crate::cpu::hypercall_eagl::eagl_read_cursor_invalidate();

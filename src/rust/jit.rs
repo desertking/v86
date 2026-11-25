@@ -671,6 +671,69 @@ pub unsafe fn jit_delphi_call_fallback_reason(i: u32) -> u32 { DELPHI_FALLBACK_R
 #[no_mangle]
 pub unsafe fn jit_delphi_call_last_miss_target() -> u32 { DELPHI_LAST_MISS_TARGET }
 
+#[derive(Clone, Copy)]
+struct DelphiSiteEntry {
+    ret: u32,
+    target: u32,
+    kind: i32,
+    epoch: u32,
+}
+
+const DELPHI_SITE_SLOTS: usize = 512;
+static mut DELPHI_SITE_CACHE: [DelphiSiteEntry; DELPHI_SITE_SLOTS] =
+    [DelphiSiteEntry { ret: 0, target: 0, kind: -1, epoch: 0 }; DELPHI_SITE_SLOTS];
+static mut DELPHI_SITE_CACHE_ON: bool = false;
+pub static mut DELPHI_CODE_EPOCH: u32 = 1;
+static mut DELPHI_SITE_CACHE_HITS: u32 = 0;
+static mut DELPHI_SITE_CACHE_FILLS: u32 = 0;
+
+#[no_mangle]
+pub unsafe fn set_jit_delphi_site_cache(on: u32) {
+    DELPHI_SITE_CACHE_ON = on != 0;
+    delphi_code_changed();
+}
+#[no_mangle]
+pub unsafe fn get_jit_delphi_site_cache() -> u32 { DELPHI_SITE_CACHE_ON as u32 }
+#[no_mangle]
+pub unsafe fn jit_delphi_site_cache_hits() -> u32 { DELPHI_SITE_CACHE_HITS }
+#[no_mangle]
+pub unsafe fn jit_delphi_site_cache_fills() -> u32 { DELPHI_SITE_CACHE_FILLS }
+
+#[inline(always)]
+pub fn delphi_code_changed() {
+    unsafe {
+        DELPHI_CODE_EPOCH = DELPHI_CODE_EPOCH.wrapping_add(1);
+    }
+}
+
+#[inline(always)]
+unsafe fn delphi_site_slot(ret: u32) -> usize { ((ret ^ (ret >> 9)) as usize) & (DELPHI_SITE_SLOTS - 1) }
+
+unsafe fn delphi_pages_tracked(pages: &[u32]) -> bool {
+    let guard = match JIT_STATE.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return false,
+    };
+    let ctx = guard.assume_init_ref();
+    pages.iter().all(|&addr| {
+        let page = Page::page_of(addr);
+        ctx.pages.contains_key(&page) || ctx.entry_points.contains_key(&page)
+    })
+}
+
+unsafe fn delphi_site_remember(ret: u32, target: u32, kind: i32, epoch: u32) {
+    let mut pages = [target, target.wrapping_add(55), target, target];
+    if kind == DELPHI_FLOOR_KIND {
+        pages[2] = target.wrapping_add(12).wrapping_add(wbuf_read_u32(target + 8));
+        pages[3] = target.wrapping_add(30).wrapping_add(wbuf_read_u32(target + 26));
+    }
+    if epoch != DELPHI_CODE_EPOCH || !delphi_pages_tracked(&pages) {
+        return;
+    }
+    DELPHI_SITE_CACHE[delphi_site_slot(ret)] = DelphiSiteEntry { ret, target, kind, epoch };
+    DELPHI_SITE_CACHE_FILLS = DELPHI_SITE_CACHE_FILLS.wrapping_add(1);
+}
+
 #[inline(always)]
 unsafe fn delphi_miss(reason: usize) -> i32 {
     DELPHI_FALLBACK_REASONS[reason] = DELPHI_FALLBACK_REASONS[reason].wrapping_add(1);
@@ -889,7 +952,7 @@ unsafe fn delphi_lean_set_slot(slot: u32, value: f64) {
 #[inline(always)]
 unsafe fn delphi_lean_cw_words(cw: u16) -> u32 { cw as u32 | ((cw | 0x0F00) as u32) << 16 }
 
-unsafe fn delphi_lean(acc: &WbufAccess, kind: i32, esp: u32, ebp: u32, ebx: u32, target: u32) -> i32 {
+unsafe fn delphi_lean(acc: &WbufAccess, kind: i32, esp: u32, ebp: u32, ebx: u32, target: u32, verified: bool) -> i32 {
     let cw = *global_pointers::fpu_control_word;
     let sw = *global_pointers::fpu_status_word;
     if sw & !cw & 0x3F != 0 || cw & 0x300 == 0 || cw & 0x20 == 0 {
@@ -971,8 +1034,8 @@ unsafe fn delphi_lean(acc: &WbufAccess, kind: i32, esp: u32, ebp: u32, ebx: u32,
             }
             let trunc_target = target.wrapping_add(12).wrapping_add(wbuf_read_u32(target + 8));
             let frac_target = target.wrapping_add(30).wrapping_add(wbuf_read_u32(target + 26));
-            if delphi_leaf_kind_virt(acc, trunc_target) != DELPHI_TRUNC_KIND
-                || delphi_leaf_kind_virt(acc, frac_target) != DELPHI_FRAC_KIND
+            if !verified && (delphi_leaf_kind_virt(acc, trunc_target) != DELPHI_TRUNC_KIND
+                || delphi_leaf_kind_virt(acc, frac_target) != DELPHI_FRAC_KIND)
             {
                 return -1;
             }
@@ -1640,8 +1703,9 @@ unsafe fn gm8_collision(acc: &WbufAccess, esp: u32, target: u32) -> i32 {
     GM8_COLLISION_KIND
 }
 
-unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32, target: u32) -> i32 {
-    if target & 0xFFF <= 0x1000 - 8 * GM8_COLLISION_WORDS.len() as u32
+unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32, target: u32, known: i32) -> i32 {
+    let verified = known >= 0;
+    if !verified && target & 0xFFF <= 0x1000 - 8 * GM8_COLLISION_WORDS.len() as u32
         && *memory::mem8.add(target as usize + 3) == 0x83
         && wbuf_ok(acc, target, 8 * GM8_COLLISION_WORDS.len() as u32, false)
         && gm8_collision_match_phys(target)
@@ -1651,13 +1715,13 @@ unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32,
     if !DELPHI_CALL_FUSION {
         return delphi_miss(2);
     }
-    let kind = delphi_leaf_kind_virt(acc, target);
+    let kind = if verified { known } else { delphi_leaf_kind_virt(acc, target) };
     if kind < 0 {
         DELPHI_LAST_MISS_TARGET = target;
         return delphi_miss(2);
     }
     if crate::softfloat::is_fpu_relaxed() {
-        let r = delphi_lean(acc, kind, esp, ebp, ebx, target);
+        let r = delphi_lean(acc, kind, esp, ebp, ebx, target, verified);
         if r >= 0 {
             return r;
         }
@@ -1702,8 +1766,8 @@ unsafe fn delphi_call_site_inner(acc: &WbufAccess, esp: u32, ebp: u32, ebx: u32,
             let trunc_target = target.wrapping_add(12).wrapping_add(wbuf_read_u32(target + 8));
             let frac_target = target.wrapping_add(30).wrapping_add(wbuf_read_u32(target + 26));
             let zero_addr = wbuf_read_u32(target + 32);
-            if delphi_leaf_kind_virt(acc, trunc_target) != DELPHI_TRUNC_KIND
-                || delphi_leaf_kind_virt(acc, frac_target) != DELPHI_FRAC_KIND
+            if !verified && (delphi_leaf_kind_virt(acc, trunc_target) != DELPHI_TRUNC_KIND
+                || delphi_leaf_kind_virt(acc, frac_target) != DELPHI_FRAC_KIND)
                 || !wbuf_ok(acc, zero_addr, 4, false)
             {
                 return delphi_miss(5);
@@ -1762,6 +1826,13 @@ unsafe fn delphi_call_site_entry(esp: u32, ebp: u32, ebx: u32) -> i32 {
         return delphi_miss(1);
     }
     let ret = wbuf_read_u32(esp);
+    if DELPHI_SITE_CACHE_ON {
+        let entry = DELPHI_SITE_CACHE[delphi_site_slot(ret)];
+        if entry.ret == ret && entry.epoch == DELPHI_CODE_EPOCH {
+            DELPHI_SITE_CACHE_HITS = DELPHI_SITE_CACHE_HITS.wrapping_add(1);
+            return delphi_call_site_inner(&acc, esp, ebp, ebx, entry.target, entry.kind);
+        }
+    }
     let site = match ret.checked_sub(5) {
         Some(site) => site,
         None => return delphi_miss(1),
@@ -1770,7 +1841,12 @@ unsafe fn delphi_call_site_entry(esp: u32, ebp: u32, ebx: u32) -> i32 {
         return delphi_miss(1);
     }
     let target = ret.wrapping_add(wbuf_read_u32(site + 1));
-    delphi_call_site_inner(&acc, esp, ebp, ebx, target)
+    let epoch = DELPHI_CODE_EPOCH;
+    let r = delphi_call_site_inner(&acc, esp, ebp, ebx, target, -1);
+    if DELPHI_SITE_CACHE_ON && (DELPHI_TRUNC_KIND..=DELPHI_FLOOR_KIND).contains(&r) {
+        delphi_site_remember(ret, target, r, epoch);
+    }
+    r
 }
 
 static mut WBUF_CALL_SITES: u32 = 1;
@@ -9944,6 +10020,7 @@ fn free_wasm_table_index(ctx: &mut JitState, wasm_table_index: WasmTableIndex) {
 }
 
 fn free_wasm_module(ctx: &mut JitState, wasm_table_index: WasmTableIndex) -> Vec<WasmTableIndex> {
+    delphi_code_changed();
     // B1b memo invalidation lives in free_wasm_table_index (reached below), the one
     // true funnel — this function is NOT on every free path (module-overwrite frees
     // bypass it).
@@ -10031,6 +10108,7 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
 pub fn jit_dirty_page_instrumentation(page: Page) { jit_dirty_page_instrumentation_ctx(&mut get_jit_state(), page) }
 
 fn jit_dirty_page_instrumentation_ctx(ctx: &mut JitState, page: Page) {
+    delphi_code_changed();
     let mut did_have_code = false;
 
     if let Some(PageInfo {
