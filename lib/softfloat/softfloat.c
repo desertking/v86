@@ -1790,7 +1790,6 @@ struct uint128
 #endif
 
 #ifndef softfloat_shiftRightJam128Extra
-#define softfloat_shiftRightJam128Extra softfloat_shiftRightJam128Extra
 /*----------------------------------------------------------------------------
 | Shifts the 192 bits formed by concatenating 'a64', 'a0', and 'extra' right
 | by 64 _plus_ the number of bits given in 'dist', which must not be zero.

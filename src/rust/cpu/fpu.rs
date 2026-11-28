@@ -917,7 +917,9 @@ pub unsafe fn fpu_fptan() {
 pub unsafe fn fpu_fpatan() {
     let st0 = fpu_get_st0();
     let st1 = fpu_get_sti(1);
+    F80::clear_exception_flags();
     fpu_write_st(*fpu_stack_ptr as i32 + 1 & 7, st1.atan2(st0));
+    *fpu_status_word |= F80::get_exception_flags() as u16;
     fpu_pop();
 }
 

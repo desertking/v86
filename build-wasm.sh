@@ -27,7 +27,7 @@ node gen/generate_analyzer.js --output-dir build/ --table analyzer
 node gen/generate_analyzer.js --output-dir build/ --table analyzer0f
 node gen/generate_flag_contracts.js
 
-echo "=== Compiling C dependencies (zstd) ==="
+echo "=== Compiling C dependencies ==="
 mkdir -p build
 
 clang -c -Wall \
@@ -35,6 +35,10 @@ clang -c -Wall \
     -DZSTDLIB_VISIBILITY="" \
     -o build/zstddeclib.o \
     lib/zstd/zstddeclib.c
+
+clang -c --target=wasm32 -O2 -fgnu89-inline -nostdlib -fvisibility=hidden -ffunction-sections -fdata-sections \
+    -DSOFTFLOAT_FAST_INT64 -DINLINE_LEVEL=5 -DSOFTFLOAT_FAST_DIV32TO16 -DSOFTFLOAT_FAST_DIV64TO32 \
+    -o build/x87.o lib/softfloat/x87.c
 
 echo "=== Building v86.wasm (Rust → WASM) ==="
 # Use .cmd wrapper on Windows, original script on Unix
@@ -49,7 +53,7 @@ cargo rustc --release \
     -- \
     -C linker=$LINKER_WRAPPER \
     -C "link-args=--import-table --global-base=4096" \
-    -C "link-args=build/zstddeclib.o" \
+    -C "link-args=build/zstddeclib.o build/x87.o" \
     -C target-feature=+bulk-memory \
     -C target-feature=+multivalue \
     -C target-feature=+simd128
