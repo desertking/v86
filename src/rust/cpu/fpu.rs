@@ -677,10 +677,17 @@ pub unsafe fn fpu_fstm32p(addr: i32) {
     return_on_pagefault!(fpu_store_m32(addr, fpu_get_st0()));
     fpu_pop();
 }
+#[no_mangle]
 pub unsafe fn fpu_fstm64(addr: i32) {
     return_on_pagefault!(fpu_store_m64(addr, fpu_get_st0()));
 }
-pub unsafe fn fpu_store_m64(addr: i32, x: F80) -> OrPageFault<()> { safe_write64(addr, x.to_f64()) }
+pub unsafe fn fpu_store_m64(addr: i32, x: F80) -> OrPageFault<()> {
+    F80::clear_exception_flags();
+    safe_write64(addr, x.to_f64_store())?;
+    *fpu_status_word |= F80::get_exception_flags() as u16;
+    Ok(())
+}
+#[no_mangle]
 pub unsafe fn fpu_fstm64p(addr: i32) {
     // XXX: writable_or_pagefault before get_st0
     return_on_pagefault!(fpu_store_m64(addr, fpu_get_st0()));

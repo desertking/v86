@@ -12,6 +12,7 @@ extern "C" {
     fn extF80M_lt_quiet(a: &F80, b: &F80) -> bool;
     fn extF80M_eq(a: &F80, b: &F80) -> bool;
     fn extF80M_to_f32(a: &F80) -> i32;
+    fn extF80M_to_f64(a: &F80) -> u64;
     fn extF80M_to_i32(a: &F80, rc: u8, exact: bool) -> i32;
     fn extF80M_to_i64(a: &F80, rc: u8, exact: bool) -> i64;
     fn x87_fpatan(y: &F80, x: &F80, out: &mut F80);
@@ -36,7 +37,6 @@ unsafe fn sync_control_word() {
         _ => 80, // 64 significand bits
     };
 }
-
 
 /// x87 rounding control and precision control are read from the LIVE control word, never
 /// cached. A derived copy is only as fresh as its last sync, and three paths write
@@ -433,6 +433,16 @@ impl F80 {
         }
         let f = f64::from_bits(self.to_f64());
         (f as f32).to_bits() as i32
+    }
+
+    pub fn to_f64_store(&self) -> u64 {
+        if is_fpu_relaxed() {
+            return self.to_f64();
+        }
+        unsafe {
+            sync_control_word();
+            extF80M_to_f64(self)
+        }
     }
 
     pub fn of_i32(src: i32) -> F80 {
