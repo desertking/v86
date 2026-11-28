@@ -1,5 +1,41 @@
-// Native f64 FPU implementation - replaces Berkeley SoftFloat
-// Trades 80-bit extended precision for 64-bit double precision (acceptable for games).
+extern "C" {
+    static mut softfloat_roundingMode: u8;
+    static mut extF80_roundingPrecision: u8;
+    static mut softfloat_exceptionFlags: u8;
+    fn extF80M_add(a: &F80, b: &F80, out: &mut F80);
+    fn extF80M_sub(a: &F80, b: &F80, out: &mut F80);
+    fn extF80M_mul(a: &F80, b: &F80, out: &mut F80);
+    fn extF80M_div(a: &F80, b: &F80, out: &mut F80);
+    fn extF80M_sqrt(a: &F80, out: &mut F80);
+    fn extF80M_lt(a: &F80, b: &F80) -> bool;
+    fn extF80M_lt_quiet(a: &F80, b: &F80) -> bool;
+    fn extF80M_eq(a: &F80, b: &F80) -> bool;
+    fn extF80M_to_f32(a: &F80) -> i32;
+    fn extF80M_to_f64(a: &F80) -> u64;
+    fn extF80M_to_i32(a: &F80, rc: u8, exact: bool) -> i32;
+    fn extF80M_to_i64(a: &F80, rc: u8, exact: bool) -> i64;
+    fn x87_fpatan(y: &F80, x: &F80, out: &mut F80);
+}
+
+type BinaryOp = unsafe extern "C" fn(&F80, &F80, &mut F80);
+
+fn softfloat_rc() -> u8 {
+    match rounding_mode() {
+        1 => 2,
+        2 => 3,
+        3 => 1,
+        _ => 0,
+    }
+}
+
+unsafe fn sync_control_word() {
+    softfloat_roundingMode = softfloat_rc();
+    extF80_roundingPrecision = match control_word() >> 8 & 3 {
+        0 => 32,
+        2 => 64,
+        _ => 80,
+    };
+}
 
 /// x87 rounding control and precision control are read from the LIVE control word, never
 /// cached. A derived copy is only as fresh as its last sync, and three paths write
@@ -355,6 +391,30 @@ impl F80 {
         }
     }
 
+    fn strict_bin(self, other: Self, op: BinaryOp) -> Self {
+        let mut result = Self::ZERO;
+        unsafe {
+            sync_control_word();
+            op(&self, &other, &mut result);
+        }
+        result
+    }
+
+    fn strict_cmp(&self, other: &Self, quiet: bool) -> Option<std::cmp::Ordering> {
+        let less = if quiet { extF80M_lt_quiet } else { extF80M_lt };
+        unsafe {
+            if less(self, other) {
+                Some(std::cmp::Ordering::Less)
+            } else if less(other, self) {
+                Some(std::cmp::Ordering::Greater)
+            } else if extF80M_eq(self, other) {
+                Some(std::cmp::Ordering::Equal)
+            } else {
+                None
+            }
+        }
+    }
+
     fn of_f64x(src: f64) -> F80 { F80::of_f64(f64::to_bits(src)) }
     fn to_f64x(&self) -> f64 { f64::from_bits(self.to_f64()) }
 
@@ -364,8 +424,24 @@ impl F80 {
     }
 
     pub fn to_f32(&self) -> i32 {
+        if !is_fpu_relaxed() {
+            unsafe {
+                sync_control_word();
+                return extF80M_to_f32(self);
+            }
+        }
         let f = f64::from_bits(self.to_f64());
         (f as f32).to_bits() as i32
+    }
+
+    pub fn to_f64_store(&self) -> u64 {
+        if is_fpu_relaxed() {
+            return self.to_f64();
+        }
+        unsafe {
+            sync_control_word();
+            extF80M_to_f64(self)
+        }
     }
 
     pub fn of_i32(src: i32) -> F80 {
@@ -444,6 +520,12 @@ impl F80 {
     }
 
     pub fn to_i32(&self) -> i32 {
+        if !is_fpu_relaxed() {
+            unsafe {
+                sync_control_word();
+                return extF80M_to_i32(self, softfloat_rc(), true);
+            }
+        }
         let f = f64::from_bits(self.to_f64());
         if f.is_nan() {
             return i32::MIN; // x87 indefinite integer
@@ -457,6 +539,12 @@ impl F80 {
     }
 
     pub fn to_i64(&self) -> i64 {
+        if !is_fpu_relaxed() {
+            unsafe {
+                sync_control_word();
+                return extF80M_to_i64(self, softfloat_rc(), true);
+            }
+        }
         if let Some(v) = self.to_i64_exact(false) {
             return v;
         }
@@ -473,6 +561,12 @@ impl F80 {
     }
 
     pub fn truncate_to_i32(&self) -> i32 {
+        if !is_fpu_relaxed() {
+            unsafe {
+                sync_control_word();
+                return extF80M_to_i32(self, 1, true);
+            }
+        }
         let f = f64::from_bits(self.to_f64());
         if f.is_nan() || f >= (i32::MAX as f64 + 1.0) || f < (i32::MIN as f64) {
             i32::MIN
@@ -482,6 +576,12 @@ impl F80 {
     }
 
     pub fn truncate_to_i64(&self) -> i64 {
+        if !is_fpu_relaxed() {
+            unsafe {
+                sync_control_word();
+                return extF80M_to_i64(self, 1, true);
+            }
+        }
         if let Some(v) = self.to_i64_exact(true) {
             return v;
         }
@@ -497,7 +597,12 @@ impl F80 {
     pub fn sin(self) -> F80 { F80::of_f64x(self.to_f64x().sin()) }
     pub fn tan(self) -> F80 { F80::of_f64x(self.to_f64x().tan()) }
     pub fn atan(self) -> F80 { F80::of_f64x(self.to_f64x().atan()) }
-    pub fn atan2(self, other: F80) -> F80 { F80::of_f64x(self.to_f64x().atan2(other.to_f64x())) }
+    pub fn atan2(self, other: F80) -> F80 {
+        if !is_fpu_relaxed() {
+            return self.strict_bin(other, x87_fpatan);
+        }
+        F80::of_f64x(self.to_f64x().atan2(other.to_f64x()))
+    }
 
     pub fn log2(self) -> F80 { F80::of_f64x(self.to_f64x().log2()) }
     pub fn ln(self) -> F80 { F80::of_f64x(self.to_f64x().ln()) }
@@ -557,6 +662,14 @@ impl F80 {
     }
 
     pub fn sqrt(self) -> F80 {
+        if !is_fpu_relaxed() {
+            let mut result = F80::ZERO;
+            unsafe {
+                sync_control_word();
+                extF80M_sqrt(&self, &mut result);
+            }
+            return result;
+        }
         F80::of_f64x(apply_precision(self.to_f64x().sqrt()))
     }
 
@@ -567,10 +680,23 @@ impl F80 {
         self != self
     }
 
-    pub fn get_exception_flags() -> u8 { 0 }
-    pub fn clear_exception_flags() {}
+    pub fn get_exception_flags() -> u8 {
+        if is_fpu_relaxed() {
+            return 0;
+        }
+        let flags = unsafe { softfloat_exceptionFlags };
+        (flags >> 4 & 1) | (flags >> 1 & 4) | (flags << 1 & 8)
+            | (flags << 3 & 16) | (flags << 5 & 32)
+    }
+
+    pub fn clear_exception_flags() {
+        unsafe { softfloat_exceptionFlags = 0; }
+    }
 
     pub fn partial_cmp_quiet(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        if !is_fpu_relaxed() {
+            return self.strict_cmp(other, true);
+        }
         let a = f64::from_bits(self.to_f64());
         let b = f64::from_bits(other.to_f64());
         a.partial_cmp(&b)
@@ -610,6 +736,9 @@ impl std::ops::Add for F80 {
             let r = apply_precision(f64::from_bits(self.mantissa) + f64::from_bits(other.mantissa));
             return F80 { mantissa: r.to_bits(), sign_exponent: RELAXED_TAG };
         }
+        if !is_fpu_relaxed() {
+            return self.strict_bin(other, extF80M_add);
+        }
         let a = f64::from_bits(self.to_f64());
         let b = f64::from_bits(other.to_f64());
         F80::of_f64(apply_precision(a + b).to_bits())
@@ -621,6 +750,9 @@ impl std::ops::Sub for F80 {
         if self.both_relaxed(&other) {
             let r = apply_precision(f64::from_bits(self.mantissa) - f64::from_bits(other.mantissa));
             return F80 { mantissa: r.to_bits(), sign_exponent: RELAXED_TAG };
+        }
+        if !is_fpu_relaxed() {
+            return self.strict_bin(other, extF80M_sub);
         }
         let a = f64::from_bits(self.to_f64());
         let b = f64::from_bits(other.to_f64());
@@ -647,6 +779,9 @@ impl std::ops::Mul for F80 {
             let r = apply_precision(f64::from_bits(self.mantissa) * f64::from_bits(other.mantissa));
             return F80 { mantissa: r.to_bits(), sign_exponent: RELAXED_TAG };
         }
+        if !is_fpu_relaxed() {
+            return self.strict_bin(other, extF80M_mul);
+        }
         let a = f64::from_bits(self.to_f64());
         let b = f64::from_bits(other.to_f64());
         F80::of_f64(apply_precision(a * b).to_bits())
@@ -658,6 +793,9 @@ impl std::ops::Div for F80 {
         if self.both_relaxed(&other) {
             let r = apply_precision(f64::from_bits(self.mantissa) / f64::from_bits(other.mantissa));
             return F80 { mantissa: r.to_bits(), sign_exponent: RELAXED_TAG };
+        }
+        if !is_fpu_relaxed() {
+            return self.strict_bin(other, extF80M_div);
         }
         let a = f64::from_bits(self.to_f64());
         let b = f64::from_bits(other.to_f64());
@@ -678,6 +816,9 @@ impl std::ops::Rem for F80 {
 
 impl PartialEq for F80 {
     fn eq(&self, other: &Self) -> bool {
+        if !is_fpu_relaxed() {
+            return unsafe { extF80M_eq(self, other) };
+        }
         if self.both_relaxed(other) {
             return f64::from_bits(self.mantissa) == f64::from_bits(other.mantissa);
         }
@@ -688,6 +829,9 @@ impl PartialEq for F80 {
 }
 impl PartialOrd for F80 {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        if !is_fpu_relaxed() {
+            return self.strict_cmp(other, false);
+        }
         if self.both_relaxed(other) {
             return f64::from_bits(self.mantissa).partial_cmp(&f64::from_bits(other.mantissa));
         }

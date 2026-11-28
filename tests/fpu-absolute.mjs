@@ -300,7 +300,7 @@ function build_cw_image(kind)
     dv.setUint16(CW_BOOT - BASE, 0x037F, true);
     dv.setFloat64(VAL27 - BASE, 2.7, true);
     dv.setFloat64(ONE - BASE, kind === "pc-wide" || kind === "pc-cancel" ? (2 - 2 ** -23) * 2 ** 127 : kind === "pc-tiny" ? 2 ** -126 : 1.0, true);
-    dv.setFloat64(THREE - BASE, kind === "pc" ? 3.0 : 2 ** 32, true);
+    dv.setFloat64(THREE - BASE, kind === "pc" ? 3.0 : kind === "pc-extended" ? 2 ** -55 : 2 ** 32, true);
 
     let o = ENTRY_OFF;
     const emit = (...b) => { for(const x of b) buf[o++] = x & 0xff; };
@@ -329,7 +329,13 @@ function build_cw_image(kind)
     }
     else {
         emit(0xDD, 0x05); imm32(ONE);       // fld  qword [1.0]
-        emit(0xDC, kind === "pc-wide" || kind === "pc-cancel" ? 0x0D : 0x35); imm32(THREE);
+        if(kind === "pc-extended") {
+            emit(0xDC, 0x05); imm32(THREE);
+            emit(0xDC, 0x25); imm32(ONE);
+        }
+        else {
+            emit(0xDC, kind === "pc-wide" || kind === "pc-cancel" ? 0x0D : 0x35); imm32(THREE);
+        }
         if(kind === "pc-cancel") {
             emit(0xD9, 0xEE, 0xDE, 0xC9); // fldz; fmulp st(1), st(0)
             emit(0xD9, 0xE8, 0xDE, 0xC1); // fld1; faddp st(1), st(0)
@@ -425,6 +431,14 @@ for(const [kind, want] of [["pc-wide", (2 - 2 ** -23) * 2 ** 159], ["pc-tiny", 2
         && (!(jit && relaxed) || r.hit > 0);
     if(!ok) fail = true;
     console.log("PC24 exponent", kind, {relaxed,jit,hit:r.hit}, ok ? "OK" : "BAD", hex(r.eax), hex(r.ebx));
+}
+
+for(const jit of [false, true]) {
+    const r = await run_cw("pc-extended", 0x037F, { jit, relaxed: false });
+    const expected = 2 ** -55;
+    const ok = r.status === "halt" && r.ecx === 0x037F && r.eax === f64hi(expected) && r.ebx === f64lo(expected);
+    if(!ok) fail = true;
+    console.log("PC64 cancellation", {jit}, ok ? "OK" : "BAD", hex(r.eax), hex(r.ebx));
 }
 
 console.log(fail ? "VERDICT: FAIL" : "VERDICT: all OK");

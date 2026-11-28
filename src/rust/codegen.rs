@@ -5322,16 +5322,8 @@ pub fn gen_fpu_relaxed_store_m32(ctx: &mut JitContext, modrm_byte: ModrmByte, po
 
 pub fn gen_fpu_relaxed_store_m64(ctx: &mut JitContext, modrm_byte: ModrmByte, pop: bool) {
     if !crate::softfloat::is_fpu_relaxed() {
-        let address_local = gen_modrm_resolve_into_local(ctx, modrm_byte);
-        gen_fpu_get_sti(ctx, 0);
-        ctx.builder.call_fn2_i64_i32_ret_i64("f80_to_f64");
-        let value_local = ctx.builder.set_new_local_i64();
-        gen_safe_write64(ctx, &address_local, &value_local);
-        ctx.builder.free_local(address_local);
-        ctx.builder.free_local_i64(value_local);
-        if pop {
-            ctx.builder.call_fn0("fpu_pop");
-        }
+        gen_modrm_resolve(ctx, modrm_byte);
+        ctx.builder.call_fn1(if pop { "fpu_fstm64p" } else { "fpu_fstm64" });
         return;
     }
 
