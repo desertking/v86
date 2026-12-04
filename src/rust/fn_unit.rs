@@ -171,8 +171,8 @@ pub struct ChainSite {
 
 pub struct Units {
     pub units: HashMap<u32, Unit, FixedHasher>,
-    pub dispatch_depth: u32,
-    pub retired: Vec<Unit>,
+    dispatch_depth: u32,
+    retired: Vec<Unit>,
     pub generations: HashMap<u32, u32, FixedHasher>,
     pub page_entries: HashMap<Page, Vec<u32>, FixedHasher>,
     pub refused: HashMap<u32, u32, FixedHasher>,
@@ -202,6 +202,13 @@ impl Units {
     pub fn slot_has_page(&self, index: u16, page: Page) -> bool {
         !mutation(M_NO_ACTIVE_WRITE_EXIT) && self.units.values().chain(self.retired.iter()).any(|u|
             (u.index.to_u16() == index || u.chain.map(|c| c.to_u16()) == Some(index)) && u.pages.contains(&page))
+    }
+
+    pub fn enter_dispatch(&mut self) { self.dispatch_depth += 1; }
+
+    pub fn leave_dispatch(&mut self) -> Vec<Unit> {
+        self.dispatch_depth -= 1;
+        if self.dispatch_depth == 0 { std::mem::take(&mut self.retired) } else { Vec::new() }
     }
 
     pub fn holds_page(&self, page: Page) -> bool {

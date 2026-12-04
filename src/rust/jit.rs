@@ -8102,7 +8102,7 @@ pub unsafe fn fn_unit_lookup(virt: u32, state_flags: CachedStateFlags) -> Option
             return None;
         },
     };
-    ctx.fn_unit.dispatch_depth += 1;
+    ctx.fn_unit.enter_dispatch();
     Some(FnUnitEntry { index: index.to_u16(), state, ret_addr, esp, ret_imm, chain })
 }
 
@@ -8112,18 +8112,15 @@ pub unsafe fn fn_unit_note_return(e: &FnUnitEntry, retired: u32) {
     use crate::fn_unit::*;
     {
         let mut ctx = get_jit_state();
-        ctx.fn_unit.dispatch_depth -= 1;
-        if ctx.fn_unit.dispatch_depth == 0 && !ctx.fn_unit.retired.is_empty() {
-            for unit in std::mem::take(&mut ctx.fn_unit.retired) {
-                for page in unit.pages {
-                    if !jit_page_has_code_ctx(&mut ctx, page) {
-                        cpu::tlb_set_has_code(page, false);
-                    }
+        for unit in ctx.fn_unit.leave_dispatch() {
+            for page in unit.pages {
+                if !jit_page_has_code_ctx(&mut ctx, page) {
+                    cpu::tlb_set_has_code(page, false);
                 }
-                free_wasm_table_index(&mut ctx, unit.index);
-                if let Some(chain) = unit.chain {
-                    free_wasm_table_index(&mut ctx, chain);
-                }
+            }
+            free_wasm_table_index(&mut ctx, unit.index);
+            if let Some(chain) = unit.chain {
+                free_wasm_table_index(&mut ctx, chain);
             }
         }
     }
