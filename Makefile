@@ -351,6 +351,9 @@ devices-test: build/v86-debug.wasm
 	./tests/devices/virtio_balloon.js
 
 rust-test: $(RUST_FILES)
+	mkdir -p build
+	rustc --edition=2021 --test tests/rust/fn-unit-lifetime.rs -o build/fn-unit-lifetime-test
+	./build/fn-unit-lifetime-test
 	env RUSTFLAGS="-D warnings" RUST_BACKTRACE=full RUST_TEST_THREADS=1 cargo test -- --nocapture
 	./tests/rust/verify-wasmgen-dummy-output.js
 
