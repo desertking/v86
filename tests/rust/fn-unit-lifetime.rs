@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+macro_rules! dbg_assert { ($($arg:tt)*) => { assert!($($arg)*) }; }
 #[path = "../../src/rust/fn_unit.rs"]
 mod fn_unit;
 #[path = "../../src/rust/page.rs"]
