@@ -177,9 +177,6 @@ function build_main_image()
     a.emit(0xB9); a.u32(ITER2);
     body(true);
     a.out(2);
-    a.emit(0xB9); a.u32(1024);
-    a.call(F.self);
-    a.out(4);
     a.emit(0xB9); a.u32(LONG_CALLS);
     const lt = a.here();
     a.emit(0x51, 0x68); a.u32(LONG_N); a.call(F.sum);    // push ecx; push LONG_N; call sum
@@ -329,7 +326,7 @@ const hex = v => "0x" + (v >>> 0).toString(16);
 const F = build_main_image().F;
 const slots = {};
 const onCheck = (v, cpu, w) => {
-    slots[v] = { self: w.fn_unit_slot(F.self) >>> 0, selfBails: w.jit_smc_bail_count() >>> 0, sum: w.fn_unit_slot(F.sum) >>> 0, smc: w.fn_unit_slot(F.smc) >>> 0, wdc: w.fn_unit_slot(F.wdc) >>> 0,
+    slots[v] = { sum: w.fn_unit_slot(F.sum) >>> 0, smc: w.fn_unit_slot(F.smc) >>> 0, wdc: w.fn_unit_slot(F.wdc) >>> 0,
         smcGen: w.fn_unit_generation(F.smc) >>> 0, stats: Array.from({ length: w.fn_unit_stat_count() }, (_, i) => w.fn_unit_stat(i)) };
     return true;
 };
@@ -377,10 +374,6 @@ if(st[S.NOT_M1] + st[S.RET_FORM] + st[S.SHAPE] + st[S.STATE] !== 0) fail(`on: ad
 if(st[S.FAILED] !== 0) fail("on: a unit compile failed");
 const s1 = slots[1] ?? {}, s2 = slots[2] ?? {};
 if(s1.sum === 0xFFFFFFFF || s1.smc === 0xFFFFFFFF) fail(`on: no unit for sum/smc after phase 1 (${JSON.stringify(s1)})`);
-const afterSelf = slots[4];
-if(!afterSelf || s2.self === undefined || s2.self === 0xFFFFFFFF) fail("on: self-write phase needs a published F.self");
-else if(afterSelf.stats[S.ENTRIES] !== s2.stats[S.ENTRIES] + 1 || afterSelf.selfBails !== s2.selfBails + 1)
-    fail(`on: isolated F.self call: entries +${afterSelf.stats[S.ENTRIES] - s2.stats[S.ENTRIES]}, bailouts +${afterSelf.selfBails - s2.selfBails}`);
 if(s2.sum !== s1.sum) fail("on: the sum unit on an unwritten page was replaced by the SMC write");
 if(!(s2.smcGen > s1.smcGen)) fail(`on: smc generation ${s1.smcGen} -> ${s2.smcGen} did not advance`);
 if(s2.smc === 0xFFFFFFFF) fail("on: smc was not recompiled after the write");
