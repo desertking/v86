@@ -171,6 +171,8 @@ pub struct ChainSite {
 
 pub struct Units {
     pub units: HashMap<u32, Unit, FixedHasher>,
+    pub dispatch_depth: u32,
+    pub retired: Vec<Unit>,
     pub generations: HashMap<u32, u32, FixedHasher>,
     pub page_entries: HashMap<Page, Vec<u32>, FixedHasher>,
     pub refused: HashMap<u32, u32, FixedHasher>,
@@ -183,6 +185,8 @@ impl Units {
     pub fn new() -> Units {
         Units {
             units: HashMap::default(),
+            dispatch_depth: 0,
+            retired: Vec::new(),
             generations: HashMap::default(),
             page_entries: HashMap::default(),
             refused: HashMap::default(),
@@ -196,7 +200,22 @@ impl Units {
 
     /// The active-code-write owner asks whether the slot running a store owns `page`.
     pub fn slot_has_page(&self, index: u16, page: Page) -> bool {
-        !mutation(M_NO_ACTIVE_WRITE_EXIT) && !self.units.is_empty() && self.units.values().any(|u| u.index.to_u16() == index && u.pages.contains(&page))
+        !mutation(M_NO_ACTIVE_WRITE_EXIT) && self.units.values().chain(self.retired.iter()).any(|u|
+            (u.index.to_u16() == index || u.chain.map(|c| c.to_u16()) == Some(index)) && u.pages.contains(&page))
+    }
+
+    pub fn holds_page(&self, page: Page) -> bool {
+        self.retired.iter().any(|unit| unit.pages.contains(&page))
+    }
+
+    fn retire(&mut self, unit: Unit, freed: &mut Vec<WasmTableIndex>) {
+        if self.dispatch_depth != 0 {
+            self.retired.push(unit);
+        }
+        else {
+            freed.push(unit.index);
+            freed.extend(unit.chain);
+        }
     }
 
     /// Removes a published unit and every unit compiled against it. Returns the slots to free.
@@ -210,10 +229,7 @@ impl Units {
                         list.retain(|&x| x != v);
                     }
                 }
-                freed.push(u.index);
-                if let Some(c) = u.chain {
-                    freed.push(c);
-                }
+                self.retire(u, freed);
                 if v != virt {
                     stat_add(S_CHAIN_DROPPED, 1.0);
                 }
@@ -259,12 +275,9 @@ impl Units {
 
     pub fn take_all(&mut self) -> Vec<WasmTableIndex> {
         let mut freed = Vec::new();
-        for (_, u) in self.units.drain() {
+        for (_, u) in std::mem::take(&mut self.units) {
             set_token(u.index, 0);
-            freed.push(u.index);
-            if let Some(c) = u.chain {
-                freed.push(c);
-            }
+            self.retire(u, &mut freed);
         }
         self.dependants = HashMap::default();
         self.waiting = HashMap::default();

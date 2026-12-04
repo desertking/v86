@@ -7175,9 +7175,9 @@ fn jit_dirty_page_instrumentation_ctx(ctx: &mut JitState, page: Page) {
 
     check_jit_state_invariants(ctx);
 
-    dbg_assert!(!jit_page_has_code_ctx(ctx, page));
+    dbg_assert!(!ctx.pages.contains_key(&page) && !ctx.entry_points.contains_key(&page));
 
-    if did_have_code {
+    if did_have_code && !ctx.fn_unit.holds_page(page) {
         cpu::tlb_set_has_code(page, false);
     }
 
@@ -7257,7 +7257,7 @@ pub fn jit_page_has_wasm_table_index(page: Page, wasm_table_index: u16) -> bool 
 }
 
 fn jit_page_has_code_ctx(ctx: &mut JitState, page: Page) -> bool {
-    ctx.pages.contains_key(&page) || ctx.entry_points.contains_key(&page)
+    ctx.pages.contains_key(&page) || ctx.entry_points.contains_key(&page) || ctx.fn_unit.holds_page(page)
 }
 
 #[no_mangle]
@@ -8102,6 +8102,7 @@ pub unsafe fn fn_unit_lookup(virt: u32, state_flags: CachedStateFlags) -> Option
             return None;
         },
     };
+    ctx.fn_unit.dispatch_depth += 1;
     Some(FnUnitEntry { index: index.to_u16(), state, ret_addr, esp, ret_imm, chain })
 }
 
@@ -8109,6 +8110,23 @@ pub unsafe fn fn_unit_lookup(virt: u32, state_flags: CachedStateFlags) -> Option
 /// recorded `ret imm16` applied; otherwise EXITED at the EIP the unit left.
 pub unsafe fn fn_unit_note_return(e: &FnUnitEntry, retired: u32) {
     use crate::fn_unit::*;
+    {
+        let mut ctx = get_jit_state();
+        ctx.fn_unit.dispatch_depth -= 1;
+        if ctx.fn_unit.dispatch_depth == 0 && !ctx.fn_unit.retired.is_empty() {
+            for unit in std::mem::take(&mut ctx.fn_unit.retired) {
+                for page in unit.pages {
+                    if !jit_page_has_code_ctx(&mut ctx, page) {
+                        cpu::tlb_set_has_code(page, false);
+                    }
+                }
+                free_wasm_table_index(&mut ctx, unit.index);
+                if let Some(chain) = unit.chain {
+                    free_wasm_table_index(&mut ctx, chain);
+                }
+            }
+        }
+    }
     stat_add(S_ENTRIES, 1.0);
     stat_add(S_INSNS, retired as f64);
     stat_max(S_MAX_RETIRED, retired as f64);
